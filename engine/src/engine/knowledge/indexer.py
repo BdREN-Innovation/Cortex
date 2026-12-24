@@ -30,7 +30,7 @@ from pathlib import Path
 from engine.contracts.documents import CleanDocument
 from engine.contracts.jsonio import read_jsonl, write_jsonl
 from engine.knowledge.chunking import ChunkConfig, chunk_documents, tokenizer_for
-from engine.knowledge.embedding import build_embedder
+from engine.knowledge.embedding import COHERE_MODEL, build_embedder
 from engine.knowledge.store import IndexMeta, build_store, save_index_meta
 
 log = logging.getLogger(__name__)
@@ -59,11 +59,14 @@ class IndexConfig:
         chunk_payload = payload.get("chunk") or {}
         # Keyword search embeds nothing, so no model's limit applies.
         embeds = payload.get("retrieval_mode") != "sparse"
-        embedding_model = payload.get("embedding_model") or "" if embeds else ""
+        embedding_model = payload.get("embedding_model") or ""
+        if not embedding_model and payload.get("embedding_provider") == "cohere":
+            embedding_model = COHERE_MODEL
+        tokenizer = tokenizer_for(embedding_model) if embeds else ""
         chunk_config = ChunkConfig(
             target_tokens=chunk_payload.get("target_tokens", 350),
             min_tokens=chunk_payload.get("min_tokens", 40),
-            tokenizer=chunk_payload.get("tokenizer") or tokenizer_for(embedding_model),
+            tokenizer=chunk_payload.get("tokenizer") or tokenizer,
         )
         return cls(
             site=payload.get("site", "default"),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -28,13 +29,19 @@ class Extracted:
     tables: list[list[list[str]]] = field(default_factory=list)  # rows of cells
 
 
+def _cell(value: object) -> str:
+    text = " ".join(str("" if value is None else value).replace("|", "\\|").split())
+    # Dashes alone would read as the line under the headings.
+    return "–" if re.fullmatch(r":?-{3,}:?", text) else text
+
+
 def rows_to_markdown(rows: list[list[str]]) -> str:
     if not rows:
         return ""
     width = max(len(r) for r in rows)
     norm = []
     for r in rows:
-        cells = ["" if c is None else " ".join(str(c).replace("|", "\\|").split()) for c in r]
+        cells = [_cell(c) for c in r]
         cells += [""] * (width - len(cells))
         norm.append(cells)
     header, *body = norm
@@ -55,6 +62,27 @@ def read_table(table: Tag) -> tuple[list[str], list[list[str]]]:
     if caption is not None:
         titles.insert(0, " ".join(caption.get_text(" ").split()))
     return [title for title in titles if title], rows
+
+
+def read_facts(table: Tag) -> list[str]:
+    """`Phone: 123` for each row, if the rows are headings beside their values."""
+    if table.find("table"):
+        return []
+    caption = table.find("caption")
+    facts = [] if caption is None else [" ".join(caption.get_text(" ").split())]
+    pairs = 0
+    for tr in table.find_all("tr"):
+        cells = tr.find_all(["td", "th"], recursive=False)
+        texts = [" ".join(cell.get_text(" ").split()) for cell in cells]
+        if len(cells) == 1:  # a title, or the name of a section
+            facts.append(texts[0])
+        elif [cell.name for cell in cells] == ["th", "td"]:
+            pairs += 1
+            name, value = texts
+            facts.append(f"{name.rstrip(' :')}: {value}" if name else value)
+        elif cells:
+            return []
+    return [fact for fact in facts if fact.strip(" :")] if pairs else []
 
 
 def _extract_breadcrumb(soup: BeautifulSoup, override_selector: str) -> list[str]:
@@ -118,6 +146,10 @@ def extract(html: str, url: str, selectors: SiteSelectors | None = None) -> Extr
 
     tables: list[list[list[str]]] = []
     for table in root.find_all("table"):
+        facts = read_facts(table)
+        if facts:
+            table.replace_with(NavigableString("\n" + "\n".join(facts) + "\n"))
+            continue
         titles, rows = read_table(table)
         if rows:
             tables.append(rows)

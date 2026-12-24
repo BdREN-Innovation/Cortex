@@ -170,6 +170,9 @@ class OpenAIEmbedder:
         return [item.embedding for item in resp.data]
 
 
+COHERE_MODEL = "embed-multilingual-v3.0"
+
+
 class CohereEmbedder:
     """Cohere's embeddings endpoint.
 
@@ -185,7 +188,7 @@ class CohereEmbedder:
     about, it's an intentional part of how this specific model works.
     """
 
-    def __init__(self, model: str = "embed-multilingual-v3.0", batch_size: int = 96, max_retries: int = 5):
+    def __init__(self, model: str = COHERE_MODEL, batch_size: int = 96, max_retries: int = 5):
         try:
             import cohere
         except ImportError as e:

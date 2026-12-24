@@ -11,10 +11,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from engine.contracts.documents import Chunk
+from engine.contracts.documents import Chunk, content_hash
 from engine.contracts.jsonio import read_json, read_jsonl
 from engine.crawler import versions
 from engine.knowledge import private, retriever, store, updater
+from engine.knowledge.chunking import TokenizerUnavailable
 from engine.knowledge.documents import ExtractConfig
 from engine.knowledge.retriever import load_retriever
 from engine.knowledge.updater import update_index
@@ -712,3 +713,232 @@ def test_a_file_that_becomes_private_is_purged_from_old_generations(
 )
 def test_which_pages_list_nocs(url, listing):
     assert private.is_noc_listing(url) is listing
+
+
+# ── Without the tokenizer ──────────────────────────────────────────────────
+
+
+@pytest.fixture
+def no_tokenizer(monkeypatch):
+    def turn_off():
+        def refuse(*_):
+            raise TokenizerUnavailable("no network")
+
+        monkeypatch.setattr(updater, "chunk_document", refuse)
+
+    return turn_off
+
+
+def test_taking_a_page_out_needs_no_tokenizer(crawls, update, live, embedder, no_tokenizer):
+    crawls.run({"/fees": FEES, "/bus": BUS})
+    update()
+    crawls.run({"/fees": FEES}, gone=["/bus"])
+    crawls.run({"/fees": FEES}, gone=["/bus"])
+    embedder.asked.clear()
+    no_tokenizer()
+
+    assert update().removed == [f"{BASE}/bus"]
+    assert "Transport" not in texts(live) and "Tuition" in texts(live)
+    assert embedder.asked == []
+
+
+def test_changed_pages_wait_for_the_tokenizer(crawls, update, live, no_tokenizer, monkeypatch):
+    crawls.run({"/fees": FEES, "/bus": BUS})
+    update()
+    crawls.run({"/fees": page("Tuition", "Now 900 taka."), "/bus": BUS, "/exams": EXAMS})
+    real = updater.chunk_document
+    no_tokenizer()
+
+    result = update()
+    assert result.unreadable == [f"{BASE}/exams", f"{BASE}/fees"]
+    assert "900" not in texts(live) and "Tuition" in texts(live)
+
+    monkeypatch.setattr(updater, "chunk_document", real)
+    result = update()
+    assert (result.changed, result.new) == ([f"{BASE}/fees"], [f"{BASE}/exams"])
+    assert "900" in texts(live) and "Examination" in texts(live)
+
+
+def test_a_first_index_without_the_tokenizer_says_why(crawls, update, no_tokenizer):
+    crawls.run({"/fees": FEES})
+    no_tokenizer()
+    with pytest.raises(TokenizerUnavailable, match="no network"):
+        update()
+
+
+def test_only_changed_documents_are_cut_again(crawls, update, monkeypatch):
+    crawls.run({"/fees": FEES, "/bus": BUS})
+    update()
+    cut, real = [], updater.chunk_document
+    monkeypatch.setattr(
+        updater, "chunk_document", lambda doc, c: cut.append(doc.canonical_url) or real(doc, c)
+    )
+    crawls.run({"/fees": page("Tuition", "New."), "/bus": BUS})
+    update()
+    assert cut == [f"{BASE}/fees"]
+
+    monkeypatch.setattr(updater, "CHUNKER", "next")
+    update()
+    assert sorted(cut[1:]) == [f"{BASE}/bus", f"{BASE}/fees"]
+    assert update().embedded == 0 and len(cut) == 3
+
+
+def test_a_moved_page_or_a_twin_needs_no_tokenizer(crawls, update, live, no_tokenizer):
+    old = {f"/p{n}": page(f"Subject{n}") for n in range(9)}
+    crawls.run({"/": page("Home"), "/fees": FEES, "/tuition-fees": FEES, **old})
+    update()
+    new = {"/": page("Home"), "/tuition-fees": FEES, **{f"/en{k}": v for k, v in old.items()}}
+    for _ in range(2):
+        crawls.run(new, gone=["/fees", *old])
+    no_tokenizer()
+
+    result = update()
+    assert (result.documents, result.unreadable) == (11, [])
+    chunks = list(read_jsonl(store.resolve_index(live) / "chunks.jsonl", Chunk.from_dict))
+    assert {c.canonical_url for c in chunks} == {BASE + path for path in new}
+    assert len({c.chunk_id for c in chunks}) == len(chunks)
+
+
+# ── Text kept from before ──────────────────────────────────────────────────
+
+LETTER = page("This office has no objection to the higher study of Somebody and the")
+
+
+def test_a_vanished_letter_is_withheld_once_the_site_calls_it_an_noc(
+    crawls, update, live, readable_files
+):
+    many = {f"/p{n}": page(f"Subject{n}") for n in range(9)}
+    crawls.run({"/": page("Home"), **many}, files={"/f.pdf": (LETTER.encode(), "")})
+    update()
+    for _ in range(2):
+        crawls.run({"/": page("Home")}, gone=[*many, "/f.pdf"])
+    assert len(update().held) == 10 and "Somebody" in texts(live)
+
+    crawls.run(
+        {"/": page("Home"), "/notices/noc": page("List")},
+        links={"/notices/noc": [f"{BASE}/f.pdf"]}, gone=["/f.pdf"],
+    )
+    result = update()
+    assert result.withheld == [f"{BASE}/f.pdf"] and len(result.held) == 9
+    assert "Somebody" not in texts(live)
+    assert update().withheld == [f"{BASE}/f.pdf"]
+
+
+@pytest.mark.parametrize("now", [b"broken", page("Holiday").encode()], ids=["unread", "uncut"])
+def test_old_text_goes_when_its_copy_is_withheld(
+    now, crawls, update, live, readable_files, no_tokenizer
+):
+    crawls.run({"/": page("Home")}, files={"/f.pdf": (LETTER.encode(), "")})
+    update()
+    assert "Somebody" in texts(live)
+    crawls.run(
+        {"/": page("Home")},
+        files={"/f.pdf": (now, ""), "/g.pdf": (LETTER.encode(), "NOC for Somebody")},
+    )
+    if now != b"broken":
+        no_tokenizer()
+    for _ in range(2):
+        assert f"{BASE}/g.pdf" in update().withheld
+        assert "Somebody" not in texts(live)
+
+
+def test_a_file_is_read_again_after_the_ocr_server_was_down(crawls, update, live, monkeypatch):
+    down, read = [True], []
+
+    def extract(folder, config, failures):
+        (row,) = read_jsonl(Path(folder) / "pages.jsonl")
+        read.append(row["canonical_url"])
+        out = Path(folder) / "documents.jsonl"
+        out.write_text("")
+        if down[0]:
+            notes = [{"url": row["url"], "path": "", "pages": {"ocr_failed": [1]}}]
+            out.with_suffix(".unread.json").write_text(json.dumps(notes))
+        else:
+            text = page("Scan")
+            doc = {
+                "doc_id": "x", "source_url": row["url"], "canonical_url": row["canonical_url"],
+                "title": "Scan", "text": text, "content_hash": content_hash(text), "fetched_at": "",
+            }
+            out.write_text(json.dumps(doc) + "\n")
+        return out
+
+    crawls.run({"/fees": FEES})
+    update()
+    monkeypatch.setattr(updater, "extract_documents", extract)
+    crawls.run({"/fees": FEES}, files={"/scan.pdf": (b"scan", "")})
+    assert update().unreadable == [f"{BASE}/scan.pdf"]
+
+    # Not again and again: a page may be impossible to read.
+    assert update().unreadable == [f"{BASE}/scan.pdf"] and len(read) == 1
+
+    down[0] = False
+    monkeypatch.setattr(updater, "RETRY", timedelta(0))
+    assert update().new == [f"{BASE}/scan.pdf"]
+    assert read == [f"{BASE}/scan.pdf"] * 2
+    assert update().unreadable == [] and len(read) == 2
+
+
+def test_a_withheld_letter_saved_again_is_still_withheld(crawls, update, live, readable_files):
+    crawls.run({"/": page("Home")}, files={"/g.pdf": (LETTER.encode(), "NOC for Somebody")})
+    assert update().withheld == [f"{BASE}/g.pdf"]
+    again = {
+        "/g.pdf": (LETTER.encode(), "NOC for Somebody"),
+        "/f.pdf": (LETTER.encode() + b" ", "Info"),
+    }
+    crawls.run({"/": page("Home")}, files=again)
+    assert update().withheld == [f"{BASE}/f.pdf", f"{BASE}/g.pdf"]
+    assert "Somebody" not in texts(live)
+
+
+def test_half_a_text_is_not_judged_for_good(crawls, update, live, readable_files, monkeypatch):
+    real, half = updater._read, [True]
+    monkeypatch.setattr(
+        updater, "_read", lambda *args: (real(*args)[0], not (half[0] and args[1].is_file))
+    )
+    judge = private.is_private
+    monkeypatch.setattr(
+        private, "is_private", lambda text, *a, **k: half[0] or judge(text, *a, **k)
+    )
+    crawls.run({"/": page("Home")}, files={"/r.pdf": (page("Routine").encode(), "Routine")})
+    result = update()
+    assert result.withheld == result.unreadable == [f"{BASE}/r.pdf"]
+    half[0] = False
+    assert update().new == [f"{BASE}/r.pdf"]
+
+
+def test_an_unread_new_version_is_judged_once_it_is_read(crawls, update, live, readable_files):
+    crawls.run({"/": page("Home")}, files={"/s.pdf": (LETTER.encode(), "")})
+    update()
+    run = crawls.run(
+        {"/": page("Home")}, files={"/s.pdf": (page("Holiday").encode(), "NOC and holidays")}
+    )
+    capture = run / "docs/s.pdf"
+    good = capture.read_bytes()
+    capture.unlink()
+    assert update().withheld == [f"{BASE}/s.pdf"]
+    assert "Somebody" not in texts(live)
+
+    # Not remembered against the new file, which only its own text can condemn.
+    capture.write_bytes(good)
+    saved = live / "withheld.json"
+    assert not saved.is_file() or read_json(saved)["withheld"] == {}
+    assert "Holiday" not in texts(live) and update().unreadable == []
+
+
+def test_private_text_goes_even_if_all_must_be_cut_again(
+    crawls, update, live, readable_files, no_tokenizer, monkeypatch
+):
+    crawls.run({"/fees": FEES}, files={"/f.pdf": (LETTER.encode(), "")})
+    update()
+    crawls.run({"/fees": FEES}, files={"/f.pdf": (LETTER.encode(), "NOC for Somebody")})
+    real = updater.chunk_document
+    monkeypatch.setattr(updater, "CHUNKER", "next")
+    no_tokenizer()
+    assert update().withheld == [f"{BASE}/f.pdf"]
+    assert "Somebody" not in texts(live) and "Tuition" in texts(live)
+
+    cut = []
+    monkeypatch.setattr(updater, "chunk_document", lambda *a: cut.append(a) or real(*a))
+    update()
+    update()
+    assert len(cut) == 1

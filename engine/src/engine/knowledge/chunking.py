@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any
 
@@ -95,6 +96,10 @@ def estimate_tokens(text: str) -> int:
     return max(1, total)
 
 
+class TokenizerUnavailable(RuntimeError):
+    """The tokenizer is not on this machine and cannot be downloaded now."""
+
+
 @lru_cache(maxsize=4)
 def _counter(tokenizer: str) -> Callable[[str], int]:
     if not tokenizer:
@@ -104,7 +109,13 @@ def _counter(tokenizer: str) -> Callable[[str], int]:
 
     # Not replaced by the estimate if this fails: chunks cut in another way
     # would all have to be embedded again.
-    loaded = Tokenizer.from_pretrained(tokenizer)
+    try:
+        loaded = Tokenizer.from_pretrained(tokenizer)
+    except Exception as exc:
+        raise TokenizerUnavailable(
+            f"Could not load the tokenizer {tokenizer!r}. It is downloaded from Hugging Face "
+            f"once, and kept in HF_HOME: {exc}"
+        ) from exc
     loaded.no_truncation()
     return lambda text: len(loaded.encode(text, add_special_tokens=False).ids)
 
@@ -130,9 +141,11 @@ _HEADING = re.compile(r"(#{1,6})\s+(\S.*)")
 MAX_NAME_TOKENS = 100
 _ROW = r"\|.*\|[ \t]*$"
 _RULE = r"\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$"
+# A row of "-" alone may be data.
+_RULE_OF_NEXT = _RULE.replace("-+", "-{3,}")
 # A row with a rule under it starts the next table, even with no line between.
 _BLOCK = re.compile(
-    rf"(?P<table>^{_ROW}\n{_RULE}(?:\n{_ROW}(?!\n{_RULE}))*)"
+    rf"(?P<table>^{_ROW}\n{_RULE}(?:\n{_ROW}(?!\n{_RULE_OF_NEXT}))*)"
     r"|(?P<heading>^#{1,6}[ \t]+\S.*$)",
     re.MULTILINE,
 )
@@ -170,6 +183,45 @@ def _is_too_wide(table: str, count: Callable[[str], int], limit: int) -> bool:
     return any(fixed + count(row) > limit for row in rows)
 
 
+def _parts(text: str, count: Callable[[str], int], limit: int) -> Iterator[str]:
+    """`text` in pieces of at most `limit` tokens, cut between words."""
+    words = deque(text.split())
+    part: list[str] = []
+    used = 0
+    while words:
+        word = words.popleft()
+        size = count(word)
+        if size > limit and len(word) > 1:  # no space to cut at
+            words.extendleft((word[len(word) // 2 :], word[: len(word) // 2]))
+            continue
+        if part and used + size > limit:
+            yield " ".join(part)
+            part, used = [], 0
+        part.append(word)
+        used += size
+    if part:
+        yield " ".join(part)
+
+
+def _is_data(names: list[str], rows: list[list[str]]) -> bool:
+    """The first row of a table without headings: `PHY 151 Optics 3 Credits` over
+    `MATH 215 Statistics 4 Credits`. In doubt it holds names."""
+
+    def alike(name: str, cell: str) -> bool:
+        if not (re.search(r"\d", name) and re.search(r"\d", cell)):
+            return False
+        ours, theirs = name.casefold().split(), cell.casefold().split()
+        shared = {word for word in set(ours) & set(theirs) if len(word) > 2 and word.isalpha()}
+        return bool(shared) and len(theirs) <= 3 * len(ours)
+
+    columns = [
+        any(alike(name, row[n]) for row in rows[:5] if n < len(row))
+        for n, name in enumerate(names)
+        if name
+    ]
+    return 2 * sum(columns) > len(columns)
+
+
 def _records(table: str, count: Callable[[str], int], limit: int) -> Iterator[str]:
     """`Name: value; Name: value` for each row, starting every part with the first.
 
@@ -178,17 +230,30 @@ def _records(table: str, count: Callable[[str], int], limit: int) -> Iterator[st
     """
     first, _, *rows = table.split("\n")
     names = _cells(first)
+    if _is_data(names, [_cells(row) for row in rows[:5]]):
+        rows.insert(0, first)
+        names = [""] * len(names)
     for row in rows:
-        pairs = [f"{n}: {c}" if n else c for n, c in zip(names, _cells(row)) if c]
-        if not pairs:
-            continue
-        record = pairs[0]
-        for pair in pairs[1:]:
-            if record != pairs[0] and count(f"{record}; {pair}") > limit:
-                yield record
-                record = pairs[0]
-            record += f"; {pair}"
-        yield record
+        label = record = ""
+        for name, cell in zip(names, _cells(row)):
+            if not cell:
+                continue
+            start = f"{name}: " if name else ""
+            room = max(limit - count(f"{label}; {start}"), limit // 4)
+            for part in _parts(cell, count, room) if count(cell) > room else [cell]:
+                pair = f"{start}{part}"
+                if not label:
+                    # What the row is about. In full once, then short if it is long.
+                    short = next(_parts(pair, count, limit // 4))
+                    label = short if short == " ".join(pair.split()) else f"{short}…"
+                    record = pair
+                elif record != label and count(f"{record}; {pair}") > limit:
+                    yield record
+                    record = f"{label}; {pair}"
+                else:
+                    record += f"; {pair}"
+        if record:
+            yield record
 
 
 class _AsWritten(MarkdownTextSerializer):
@@ -224,6 +289,8 @@ def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
     doc = DoclingDocument(name="document")
     offsets: dict[str, int] = {}
     tables: dict[str, str] = {}
+    headings: list[int] = []
+    above: dict[int, int] = {}  # tokens of the headings in force, by level
 
     def add_text(words: str, offset: int) -> None:
         if words:
@@ -235,7 +302,9 @@ def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
             cells = [cell for row in (names, *rows) for cell in _cells(row) if cell]
             add_text("\n".join(cells), offset)
             continue
-        if kind == "table" and _is_too_wide(block, count, config.target_tokens):
+        # What the headings in force leave, and a line break for each.
+        room = config.target_tokens - sum(above.values()) - 2 * len(above)
+        if kind == "table" and _is_too_wide(block, count, room):
             for record in _records(block, count, config.target_tokens // 2):
                 add_text(record, offset)
             continue
@@ -245,11 +314,22 @@ def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
         elif kind == "heading":
             marks, words = _HEADING.fullmatch(block.strip()).groups()
             # Headings are repeated on each chunk, and Docling drops all of them
-            # when they do not fit. A long one is a paragraph.
-            if count(words) > config.target_tokens // 6:
-                add_text(words, offset)
-                continue
-            item = doc.add_heading(text=words, level=len(marks))
+            # when they do not fit. So a long one is shortened, and written in
+            # full once under itself.
+            size, level = count(words), len(marks)
+            above = {n: tokens for n, tokens in above.items() if n < level}
+            most = min(config.target_tokens // 6, config.target_tokens // 3 - sum(above.values()))
+            most = max(most, config.target_tokens // 12, 1)
+            full = words if size > most else ""
+            if full:
+                words = next(_parts(words, count, most)) + "…"
+                size = count(words)
+            above[level] = size
+            headings.append(offset)
+            item = doc.add_heading(text=words, level=level)
+            offsets[item.self_ref] = offset
+            add_text(full, offset)
+            continue
         else:
             add_text(block, offset)
             continue
@@ -266,6 +346,9 @@ def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
         origins = [offsets[item.self_ref] for item in chunk.meta.doc_items]
         if not piece:
             continue
+        # A heading may end the page before. It counts for the first chunk under it.
+        while headings and headings[0] <= max(origins):
+            origins.append(headings.pop(0))
         if pieces and min(count(piece), count(pieces[-1][0])) < config.min_tokens:
             joined = f"{pieces[-1][0]}\n\n{piece}"
             if count(joined) <= config.target_tokens:
@@ -293,30 +376,46 @@ def _page_span(page_offsets: list[list[int]], origins: list[int]) -> dict:
     return {"page_start": min(found), "page_end": max(found)} if found else {}
 
 
+def _from_document(doc: CleanDocument, pages: dict) -> dict:
+    """What a chunk copies from its document, whatever part of it the chunk holds."""
+    # Offsets describe the whole document; each chunk keeps only its own pages.
+    meta = {key: value for key, value in doc.meta.items() if key != "page_offsets"}
+    return {
+        "doc_id": doc.doc_id,
+        "canonical_url": doc.canonical_url,
+        "title": doc.title,
+        "section_path": doc.section_path,
+        "meta": {**meta, **pages},
+    }
+
+
 def chunk_document(doc: CleanDocument, config: ChunkConfig | None = None) -> list[Chunk]:
     config = config or ChunkConfig()
     if not doc.text.strip():
         return []
 
-    # Offsets describe the whole document; each chunk keeps only its own pages.
-    meta = {key: value for key, value in doc.meta.items() if key != "page_offsets"}
     page_offsets = doc.meta.get("page_offsets") or []
     count = _counter(config.tokenizer)
-
     return [
         Chunk(
             chunk_id=_chunk_id(doc.doc_id, ordinal),
-            doc_id=doc.doc_id,
             text=text,
             ordinal=ordinal,
-            canonical_url=doc.canonical_url,
-            title=doc.title,
-            section_path=doc.section_path,
             token_estimate=count(text),
-            meta={**meta, **_page_span(page_offsets, origins)},
+            **_from_document(doc, _page_span(page_offsets, origins)),
         )
         for ordinal, (text, origins) in enumerate(_cut(doc.text, config))
     ]
+
+
+def relabel(chunks: list[Chunk], doc: CleanDocument) -> list[Chunk]:
+    """Chunks cut earlier from the same text, as they would be cut from `doc` now."""
+    out = []
+    for chunk in chunks:
+        pages = {k: chunk.meta[k] for k in ("page_start", "page_end") if k in chunk.meta}
+        new_id = _chunk_id(doc.doc_id, chunk.ordinal)
+        out.append(replace(chunk, chunk_id=new_id, **_from_document(doc, pages)))
+    return out
 
 
 def chunk_documents(docs: list[CleanDocument], config: ChunkConfig | None = None) -> list[Chunk]:

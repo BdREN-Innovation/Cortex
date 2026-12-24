@@ -112,8 +112,16 @@ def extract_docx(path: str) -> tuple[str, list]:
     # hard-fail for anyone without python-docx installed — same convention
     # as fitz/pdfplumber inside the PDF engine functions.
     from docx import Document
+    from docx.oxml.ns import qn
 
     doc = Document(path)
+    # python-docx does not see what is inside a content control (a date picker, a
+    # drop-down, a repeating row), and the cells after it would move over.
+    for control in reversed(doc.element.body.xpath(".//w:sdt")):
+        for content in control.findall(qn("w:sdtContent")):
+            for child in list(content):
+                control.addprevious(child)
+        control.getparent().remove(control)
     text_parts, tables = [], []
 
     # doc.paragraphs and doc.tables lose interleaving order on their own

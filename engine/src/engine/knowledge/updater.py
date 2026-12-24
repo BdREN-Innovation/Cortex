@@ -34,7 +34,7 @@ import tempfile
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -46,7 +46,7 @@ from engine.crawler import versions
 from engine.crawler.discover import discover
 from engine.crawler.frontier import canonicalize
 from engine.knowledge import private
-from engine.knowledge.chunking import chunk_document
+from engine.knowledge.chunking import ChunkConfig, TokenizerUnavailable, chunk_document, relabel
 from engine.knowledge.documents import ExtractConfig, extract_documents
 from engine.knowledge.embedding import build_embedder
 from engine.knowledge.indexer import IndexConfig
@@ -65,6 +65,10 @@ log = logging.getLogger(__name__)
 
 # Raise this when files are read in a new way: every page is then read again.
 READER = "2"
+# Raise this when text is cut in a new way: every document is then cut again.
+CHUNKER = "2"
+# A file that OCR could not read whole is tried again after this long.
+RETRY = timedelta(hours=6)
 
 # More of the index than this disappearing at once is more likely a broken site
 # or a "down for maintenance" page than a real clear-out.
@@ -199,8 +203,13 @@ def _file_type(content_path: str) -> str:
     return _FILE_TYPES.get(Path(content_path).suffix.lower(), "html")
 
 
-def _read(capture: Path, version: versions.Version, extract: ExtractConfig) -> CleanDocument | None:
-    """Turn one capture into text. None when it holds too little to be useful."""
+def _read(
+    capture: Path, version: versions.Version, extract: ExtractConfig
+) -> tuple[CleanDocument | None, bool]:
+    """(the text of one capture, whether it is all there is to read).
+
+    The text is None when it is too little to be useful.
+    """
 
     if not capture.is_file():
         raise _Unreadable(f"{capture} is missing")
@@ -212,11 +221,16 @@ def _read(capture: Path, version: versions.Version, extract: ExtractConfig) -> C
         failures: list[str] = []
         out = extract_documents(folder, replace(extract, save_tables=False), failures=failures)
         docs = list(read_jsonl(out, factory=CleanDocument.from_dict))
+        # A parser lists there the pages it could not read, by reason.
+        notes = out.with_suffix(".unread.json")
+        unread = read_json(notes) if notes.is_file() else []
 
     if failures:
         raise _Unreadable(f"{version.url} could not be read, see the log")
 
-    return docs[0] if docs else None
+    # The OCR server was down, say. Any other reason will still be true next time.
+    complete = not any("ocr_failed" in note["pages"] for note in unread)
+    return (docs[0] if docs else None), complete
 
 
 def _finish(doc: CleanDocument, url: str, version: versions.Version, site: str) -> CleanDocument:
@@ -319,6 +333,8 @@ class _Withheld:
         found = self._saved.get("withheld") or {}
         if self._saved.get("rules") != private.RULES:
             found = {}
+        # What they said, to know it again in a document that is kept from before.
+        self._texts: dict[str, str] = self._saved.get("texts") or {}
         self._found: dict[str, str] = {
             key: url
             for key, url in found.items()
@@ -335,11 +351,32 @@ class _Withheld:
     def released(self, url: str, version: versions.Version) -> bool:
         return self._key(url, version) in self._released
 
-    def add(self, url: str, version: versions.Version) -> None:
+    def add(self, url: str, version: versions.Version, text: str = "") -> None:
         self._found.setdefault(self._key(url, version), url)
+        if text and version.is_file:
+            self._texts[self._key(url, version)] = self._print(text)
+
+    @staticmethod
+    def _print(text: str) -> str:
+        """The same for a file that was saved again, whatever that did to its spaces."""
+        return _hash("text", " ".join(text.split()))
+
+    def has_text(self, text: str) -> bool:
+        text = self._print(text)
+        return any(self._texts.get(key) == text for key in self._found)
+
+    def released_text(self, text: str) -> bool:
+        text = self._print(text)
+        return any(self._texts.get(key) == text for key in self._released)
 
     def save(self) -> None:
-        now = {"rules": private.RULES, "withheld": self._found, "released": self._released}
+        known = self._found.keys() | self._released.keys()
+        now = {
+            "rules": private.RULES,
+            "withheld": self._found,
+            "texts": {key: text for key, text in self._texts.items() if key in known},
+            "released": self._released,
+        }
         if now != self._saved and (self._found or self._saved):
             _save_json(self._path, now)
 
@@ -351,6 +388,8 @@ class _Corpus:
     withheld: list[str]
     # Left out because someone decided so, not because the site changed.
     excluded: set[str]
+    # Whether a document from an earlier update may be used again.
+    may_keep: Callable[[str, CleanDocument], bool] = lambda _url, _old: False
 
 
 def _read_site(
@@ -371,8 +410,22 @@ def _read_site(
     keys: dict[str, str] = {}
 
     def is_private(text: str, url: str, version: versions.Version) -> bool:
-        if withheld.released(url, version):
+        return not withheld.released(url, version) and judge(text, url, version)
+
+    def may_keep(url: str, old: CleanDocument) -> bool:
+        """Whether text from an earlier update may stay, by what is known now."""
+        if withheld.has_text(old.text):
             return False
+        if withheld.released_text(old.text):
+            return True
+        version = captures.get(url)
+        if version is None:
+            return not private.has_details(old.text)
+        if withheld.released(url, version):
+            return True
+        return not judge(old.text, url, version)
+
+    def judge(text: str, url: str, version: versions.Version) -> bool:
         if version.is_file:
             label = f"{labels.get(url, '')} | {private.url_words(url)}"
             return private.is_private(text, label, listed=url in listed)
@@ -389,50 +442,99 @@ def _read_site(
         if (file_types and _file_type(version.content_path) not in file_types) or not in_scope(url):
             corpus.excluded.add(url)
             continue
-        if withheld.has(url, version) or url in removed:
+        if withheld.has(url, version):
+            continue
+        if url in removed:
+            # It may stay for a while if too much went at once, so it is still judged.
+            old = previous.get(url)
+            if old and is_private(old.text, url, version):
+                withheld.add(url, version, old.text)
             continue
 
         keys[url] = key = _hash(
             "doc", READER, url, version.fingerprint, version.content_path.rsplit(".", 1)[-1],
             asdict(extract), private.RULES,
+            # Scans left out for want of an OCR server are read once there is one.
+            bool(extract.parser and os.environ.get("OCR_URL")),
         )
         known = None if rebuild else cache.doc(key)
+        complete = known is None or "partial" not in known
+        if not complete and datetime.now(timezone.utc) - datetime.fromisoformat(
+            known["partial"]
+        ) >= RETRY:
+            known = None
 
         if known is None:
             try:
-                doc = _read(site_dir / version.last_run_id / version.content_path, version, extract)
+                capture = site_dir / version.last_run_id / version.content_path
+                doc, complete = _read(capture, version, extract)
             except Exception as exc:
                 # Kept as it was, and tried again next time.
                 log.warning("Could not read %s: %s", url, exc)
                 corpus.unreadable.append(url)
                 old = previous.get(url)
-                if old and is_private(old.text, url, version):
-                    withheld.add(url, version)
-                elif old:
+                if old and may_keep(url, old):
                     corpus.docs[url] = old
+                elif old and old.meta.get("version") == version.number:
+                    withheld.add(url, version, old.text)
+                elif old:
+                    # The new version may be harmless. It is judged once it is read.
+                    corpus.withheld.append(url)
                 continue
         else:
             doc = CleanDocument.from_dict(known["doc"]) if known["doc"] else None
 
         # Judged every time, because the site may have said more about it since.
         if doc and is_private(doc.text, url, version):
-            withheld.add(url, version)
+            if complete or private.has_details(doc.text):
+                withheld.add(url, version, doc.text)
+            else:
+                # Half a text can mislead. It stays out until all of it was read.
+                corpus.unreadable.append(url)
+                corpus.withheld.append(url)
             continue
 
         if known is None:
-            cache.put_doc(key, {"doc": asdict(doc) if doc else None})
+            body = {"doc": asdict(doc) if doc else None}
+            if not complete:
+                body["partial"] = datetime.now(timezone.utc).isoformat()
+            cache.put_doc(key, body)
+        if not complete:
+            corpus.unreadable.append(url)
+            old = previous.get(url)
+            if old and (doc is None or old.meta.get("version") == version.number):
+                corpus.docs[url] = old  # no worse than what could be read now
+                continue
         if doc:
             corpus.docs[url] = _finish(doc, url, version, config.site)
 
-    # Now that all are known: the same file may have come by under another name.
+    # Now that all are known: the same file may have come by under another name, or
+    # have been saved again, which changes the file but not what it says.
+    for url, doc in corpus.docs.items():
+        version = captures[url]
+        if version.is_file and not withheld.released(url, version):
+            if withheld.has_text(doc.text) and doc is not previous.get(url):
+                withheld.add(url, version, doc.text)
     for url, version in captures.items():
         if withheld.has(url, version) and url not in corpus.excluded:
-            corpus.withheld.append(url)
+            if url not in corpus.withheld:
+                corpus.withheld.append(url)
             corpus.docs.pop(url, None)
             if url in keys:
                 cache.forget_doc(keys[url])
 
+    # Text kept from before may be private by what the site says now, or be the
+    # same as a file withheld under another address.
+    for url, old in previous.items():
+        if url in corpus.excluded or url in corpus.withheld:
+            continue
+        kept = corpus.docs.get(url)
+        if (kept is None or kept is old) and not may_keep(url, old):
+            corpus.docs.pop(url, None)
+            corpus.withheld.append(url)
+
     withheld.save()
+    corpus.may_keep = may_keep
     corpus.withheld.sort()
     corpus.excluded.update(corpus.withheld)
     return corpus
@@ -593,7 +695,16 @@ def _update(
     if not docs:
         raise ValueError(f"no readable page or file has been captured for {config.site}")
 
-    chunks = [chunk for doc in docs.values() for chunk in chunk_document(doc, config.chunk)]
+    old_meta = read_json(current / "index_meta.json") if has_current else {}
+    chunking = _hash("chunking", CHUNKER, asdict(config.chunk))
+    reusable = not rebuild and old_meta.get("config", {}).get("chunking") == chunking
+    docs, chunks, uncut = _cut(
+        docs, config.chunk, previous, {} if rebuild else published, reusable, corpus.may_keep
+    )
+    if uncut and not reusable:
+        # Cut in the old way still, so that the next update cuts all of them again.
+        chunking = old_meta.get("config", {}).get("chunking") or ""
+    update.unreadable = sorted({*update.unreadable, *uncut})
     for chunk in chunks:
         chunk.university_id = config.site
 
@@ -617,8 +728,7 @@ def _update(
         name = config.collection or config.site
         collection = f"{name}-live-{_hash(embedder_id)[:6]}"
 
-    identity = _hash(settings, asdict(config.chunk), backend, collection)
-    old_meta = read_json(current / "index_meta.json") if has_current else {}
+    identity = _hash(settings, chunking, backend, collection)
     same = (
         [asdict(chunk) for chunk in chunks] == list(published.values())
         and old_meta.get("config", {}).get("identity") == identity
@@ -686,7 +796,7 @@ def _update(
             built_at=now.isoformat(),
             source_documents=str(folder / update.generation / "documents.jsonl"),
             # The file's own settings too: the retriever reads some of them here.
-            config={**asdict(config), **settings, "identity": identity},
+            config={**asdict(config), **settings, "identity": identity, "chunking": chunking},
             backend=backend,
             collection=collection,
         ),
@@ -717,6 +827,66 @@ def _update(
         shutil.rmtree(old, ignore_errors=True)
 
     return update
+
+
+def _cut(
+    docs: dict[str, CleanDocument],
+    config: ChunkConfig,
+    previous: dict[str, CleanDocument],
+    published: dict[str, dict],
+    reusable: bool,
+    may_keep: Callable[[str, CleanDocument], bool],
+) -> tuple[dict[str, CleanDocument], list[Chunk], list[str]]:
+    """(documents, their chunks, addresses that could not be cut).
+
+    A document with the same text keeps its published chunks. So an update that
+    only takes something out needs no tokenizer, and cannot fail for want of one.
+    If they were cut in another way (not `reusable`), they serve only until then.
+    """
+    ready: dict[str, list[Chunk]] = {}
+    for body in published.values():
+        ready.setdefault(body["doc_id"], []).append(Chunk.from_dict(body))
+
+    # By text too: a page may have moved, or its twin may take its place.
+    by_text = {_to_cut(old): ready[old.doc_id] for old in previous.values() if old.doc_id in ready}
+
+    kept: dict[str, CleanDocument] = {}
+    chunks: list[Chunk] = []
+    uncut: list[str] = []
+    problem: TokenizerUnavailable | None = None
+    for url, doc in docs.items():
+        old = previous.get(url)
+        same_text = by_text.get(_to_cut(doc))
+        if same_text and reusable:
+            cut = relabel(same_text, doc)
+        else:
+            try:
+                if problem:
+                    raise problem
+                cut = chunk_document(doc, config)
+            except TokenizerUnavailable as exc:
+                problem = exc
+                uncut.append(url)
+                # As it was before, and tried again next time.
+                if same_text:
+                    cut = relabel(same_text, doc)
+                elif old and old.doc_id in ready and may_keep(url, old):
+                    doc, cut = old, ready[old.doc_id]
+                else:
+                    continue
+        kept[url] = doc
+        chunks.extend(cut)
+
+    if problem and not kept:
+        raise problem
+    if problem:
+        log.warning("%d documents wait for the next update: %s", len(uncut), problem)
+    return kept, chunks, uncut
+
+
+def _to_cut(doc: CleanDocument) -> tuple:
+    """All of a document that decides where it is cut."""
+    return doc.text, json.dumps(doc.meta.get("page_offsets") or [])
 
 
 def _purge(folder: Path, current: Path, withheld: set[str]) -> None:
