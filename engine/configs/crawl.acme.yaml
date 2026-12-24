@@ -28,9 +28,9 @@ assets:
   max_documents: 5
 
 fetch:
-  # 0.2s is safe ONLY because this is a local server you are running yourself.
-  # Never use a delay below 1.0 against a site you do not own.
-  delay_seconds: 0.2
+  # 1.0s is the crawler's minimum (pipeline rejects anything lower), even for
+  # this local server. Never go below it against a site you do not own.
+  delay_seconds: 1.0
   obey_robots: true                 # the fixture ships a robots.txt that
                                     # disallows /private/, so this is testable
 
