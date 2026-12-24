@@ -18,7 +18,7 @@ from engine.contracts.documents import CrawledPage, RawAsset, RawPage, make_doc_
 from engine.crawler import pipeline, skips
 from engine.crawler.fetcher import FetchPolicy
 from engine.crawler.frontier import canonicalize
-from engine.crawler.pipeline import AssetPolicy, CrawlConfig, crawl_async
+from engine.crawler.pipeline import AssetPolicy, CrawlConfig, SitemapPolicy, crawl_async
 from engine.crawler.skips import Skip
 
 HOME = "https://site.test/"
@@ -86,6 +86,7 @@ def _crawl(tmp_path, monkeypatch, fake: FakeFetcher, **overrides) -> Path:
         max_depth=2,
         max_pages=overrides.get("max_pages", 10),
         fetch=FetchPolicy(delay_seconds=1.0),
+        sitemap=SitemapPolicy(enabled=False),
         assets=AssetPolicy(max_documents=overrides.get("max_documents", 10)),
     )
     return asyncio.run(crawl_async(config, out_root=tmp_path, run_id="site-test"))

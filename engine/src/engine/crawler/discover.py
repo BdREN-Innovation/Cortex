@@ -6,6 +6,7 @@ TEAM A OWNS THIS FILE.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
@@ -22,6 +23,12 @@ DOCUMENT_EXTENSIONS = (
     ".csv",
 )
 
+# Navigation written as JavaScript: location.href = '...', window.open('...').
+_SCRIPT_LINK = re.compile(
+    r"""(?:location(?:\.href)?\s*=|location\.(?:assign|replace)\(|window\.open\()"""
+    r"""\s*["']([^"']+)["']"""
+)
+
 
 @dataclass
 class Discovered:
@@ -33,10 +40,29 @@ class Discovered:
     lang: str = "en"
 
 
-def _is_document_url(url: str) -> bool:
+def is_document_url(url: str) -> bool:
     """Return True when the URL points to a supported document type."""
     path = urlsplit(url).path.lower()
     return path.endswith(DOCUMENT_EXTENSIONS)
+
+
+def _candidate_links(soup: BeautifulSoup) -> list[str]:
+    """Every address the page can send a visitor to, in document order."""
+
+    found: list[str] = []
+
+    for tag in soup.find_all(True):
+        if tag.name == "a" and isinstance(tag.get("href"), str):
+            found.append(tag["href"])
+
+        if isinstance(tag.get("data-href"), str):
+            found.append(tag["data-href"])
+
+        for attribute in ("onclick", "href"):
+            if isinstance(tag.get(attribute), str):
+                found.extend(_SCRIPT_LINK.findall(tag[attribute]))
+
+    return found
 
 
 def discover(html: str, url: str) -> Discovered:
@@ -52,12 +78,12 @@ def discover(html: str, url: str) -> Discovered:
     seen_links: set[str] = set()
     seen_documents: set[str] = set()
 
-    for anchor in soup.find_all("a", href=True):
-        href = anchor.get("href")
+    # Single-page apps often set <base href="/">, which every relative link on
+    # the page is resolved against.
+    base_tag = soup.find("base", href=True)
+    base_url = urljoin(url, base_tag["href"].strip()) if base_tag else url
 
-        if not isinstance(href, str):
-            continue
-
+    for href in _candidate_links(soup):
         href = href.strip()
 
         if not href:
@@ -73,7 +99,7 @@ def discover(html: str, url: str) -> Discovered:
         ):
             continue
 
-        absolute_url = urljoin(url, href)
+        absolute_url = urljoin(base_url, href)
 
         # Only HTTP(S) URLs should enter the crawler.
         scheme = urlsplit(absolute_url).scheme.lower()
@@ -81,12 +107,16 @@ def discover(html: str, url: str) -> Discovered:
         if scheme not in {"http", "https"}:
             continue
 
-        if _is_document_url(absolute_url):
+        if is_document_url(absolute_url):
             if absolute_url not in seen_documents:
                 seen_documents.add(absolute_url)
                 document_links.append(absolute_url)
         else:
-            # Keep normal links exactly as they appeared in the HTML.
+            # Keep normal links exactly as they appeared in the HTML, unless
+            # only <base> can resolve them.
+            if base_tag:
+                href = absolute_url
+
             if href not in seen_links:
                 seen_links.add(href)
                 links.append(href)

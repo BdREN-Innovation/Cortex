@@ -50,6 +50,9 @@ own unfinished work.
 | 1 | `fetcher.py` | HTTP with manners: robots, one rate limiter per host, retries | `test_fetcher.py` |
 | 2 | `frontier.py` | URL canonicalisation, scope rules, the queue, skip reasons | `test_frontier_skips.py` |
 | 3 | `discover.py` | Find links and linked files in HTML | through `test_pipeline_documents.py` |
+| | `page_checks.py` | Does a page need a browser? Did the capture work? | `test_page_checks.py` |
+| | `render.py` | Wait, scroll, press "load more", read tabs | `test_dynamic_site.py` |
+| | `sitemap.py` | Pages the site lists but may not link | `test_page_checks.py`, `test_dynamic_site.py` |
 | 4 | `pipeline.py` | Chain them together, write the artifacts | `test_pipeline_documents.py` |
 
 `skips.py` holds the reasons a URL can be left out; both `fetcher.py` and
@@ -65,6 +68,35 @@ seeds ─▶ frontier ─▶ fetcher ─▶ discover ─▶ pipeline ─▶ page
 the highest-leverage function you own — it is what stops `/pricing`,
 `/pricing/`, `/pricing?utm_source=x` and `/pricing#plans` becoming four copies
 of one page in the search index.
+
+### One crawler for every site
+
+There is one crawler, and a site differs only in its settings:
+
+1. **Nothing.** `engine crawl --url https://www.example.ac.bd/` uses the defaults.
+2. **A config.** When a page is missed or captured badly, add a line to the
+   `render:` section of `configs/crawl.<site>.yaml`. The example config lists them.
+3. **Its own code**, as in `cuet/`, only for an important site with a data API.
+
+Each page is fetched with plain HTTP first. It is opened in Chromium when the
+HTML shows a JavaScript framework, has almost no text, or has an empty table.
+Content added by an ordinary script leaves no such trace, so the first three
+plain pages of each host, and one in every 20 after that, are also rendered. If
+the browser finds clearly more text, the whole host moves to the browser.
+
+A page that answers 200 but is not real content is skipped with a reason:
+`soft_404`, `empty_render` (after a second, slower try) or `blocked` (a bot
+challenge, which the crawler does not try to get around). In `pages.jsonl`,
+`meta.browser_reason` says why the browser was used and `meta.render_notes` says
+what it could not load.
+
+Tab panels and list pages that replace each other are saved at the end of the
+page's main element, in `<section data-cortex-state="tab: Fees">`. That markup is
+ours, not the site's.
+
+**Not handled:** links that exist only as a click handler inside a framework
+(a sitemap usually covers those), content inside iframes, and pages behind a
+login.
 
 ### The decisions are yours
 

@@ -17,10 +17,13 @@ from engine.contracts.documents import RawAsset, RawPage
 from engine.crawler import fetcher as fetcher_module
 from engine.crawler import skips
 from engine.crawler.fetcher import FetchPolicy, Fetcher
+from engine.crawler.render import RenderPolicy
 
 HOST = "https://site.test"
 OTHER_HOST = "https://other.test"
 DELAY = 0.2
+# These tests count renders, so every page goes through the stand-in browser.
+BROWSER = RenderPolicy(mode="always")
 PLACEHOLDER_PDF = (Path(__file__).parent / "fixtures" / "placeholder.pdf").read_bytes()
 
 
@@ -41,7 +44,7 @@ class FakeCrawler:
         self.hits.append((time.monotonic(), url))
         # A render takes time; the gap has to hold regardless.
         await asyncio.sleep(0.01)
-        status, html = self.pages.get(url, (200, "<html><body>placeholder</body></html>"))
+        status, html = self.pages.get(url, (200, '<a href="/">placeholder</a>'))
         return SimpleNamespace(
             url=url, success=status < 400, status_code=status, html=html, error_message=""
         )
@@ -69,7 +72,7 @@ def test_requests_to_one_host_are_spaced_by_delay_seconds(monkeypatch):
     _fake_browser(monkeypatch, hits)
     pdf = (200, PLACEHOLDER_PDF, {"Content-Type": "application/pdf"})
     routes = {f"{HOST}/files/a.pdf": pdf, f"{HOST}/files/b.pdf": pdf}
-    policy = FetchPolicy(delay_seconds=DELAY, concurrency=3, max_retries=0)
+    policy = FetchPolicy(render=BROWSER, delay_seconds=DELAY, concurrency=3, max_retries=0)
 
     async def scenario():
         async with Fetcher(policy, transport=_transport(hits, routes)) as fetcher:
@@ -101,7 +104,7 @@ def test_requests_to_one_host_are_spaced_by_delay_seconds(monkeypatch):
 def test_different_hosts_do_not_wait_for_each_other(monkeypatch):
     hits: list[tuple[float, str]] = []
     _fake_browser(monkeypatch, hits)
-    policy = FetchPolicy(delay_seconds=1.0, concurrency=2, obey_robots=False)
+    policy = FetchPolicy(render=BROWSER, delay_seconds=1.0, concurrency=2, obey_robots=False)
 
     async def scenario():
         async with Fetcher(policy, transport=_transport(hits, {})) as fetcher:
@@ -124,7 +127,9 @@ def test_a_url_not_fetched_comes_back_with_the_reason(monkeypatch):
         f"{HOST}/robots.txt": (200, b"User-agent: *\nDisallow: /private\n", {}),
         f"{HOST}/files/big.pdf": (200, b"x" * 100, {"Content-Type": "application/pdf"}),
     }
-    policy = FetchPolicy(delay_seconds=0.0, max_bytes=40, max_asset_bytes=64, max_retries=0)
+    policy = FetchPolicy(
+        render=BROWSER, delay_seconds=0.0, max_bytes=40, max_asset_bytes=64, max_retries=0
+    )
 
     async def scenario():
         async with Fetcher(policy, transport=_transport(hits, routes)) as fetcher:
@@ -157,7 +162,7 @@ def test_a_file_that_keeps_failing_is_a_5xx_after_the_retries(monkeypatch):
     _fake_browser(monkeypatch, hits)
     url = f"{HOST}/files/flaky.pdf"
     routes = {url: (503, b"", {"Retry-After": "0"})}
-    policy = FetchPolicy(delay_seconds=0.0, max_retries=1, obey_robots=False)
+    policy = FetchPolicy(render=BROWSER, delay_seconds=0.0, max_retries=1, obey_robots=False)
 
     async def scenario():
         async with Fetcher(policy, transport=_transport(hits, routes)) as fetcher:
