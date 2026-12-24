@@ -53,6 +53,7 @@ own unfinished work.
 | | `page_checks.py` | Does a page need a browser? Did the capture work? | `test_page_checks.py` |
 | | `render.py` | Wait, scroll, press "load more", read tabs | `test_dynamic_site.py` |
 | | `sitemap.py` | Pages the site lists but may not link | `test_page_checks.py`, `test_dynamic_site.py` |
+| | `versions.py` | Number each version of a page or file, find old ones | `test_versions.py` |
 | 4 | `pipeline.py` | Chain them together, write the artifacts | `test_pipeline_documents.py` |
 
 `skips.py` holds the reasons a URL can be left out; both `fetcher.py` and
@@ -97,6 +98,34 @@ ours, not the site's.
 **Not handled:** links that exist only as a click handler inside a framework
 (a sitemap usually covers those), content inside iframes, and pages behind a
 login.
+
+### Versions and dates
+
+Each crawl is a separate dated folder, `data/sites/<site>/<site>-<UTC time>/`, and
+is never overwritten. Every page and file in `pages.jsonl` says in `meta` which
+version it is:
+
+| Field | Meaning |
+|---|---|
+| `run_id` | the crawl that captured this copy |
+| `version` | 1, 2, 3... goes up only when the content changes |
+| `version_date`, `version_run_id` | when, and in which crawl, this version first appeared |
+| `previous_run_id` | the last crawl holding the version before it, if it just changed |
+| `change_status` | `new`, `changed` or `unchanged` |
+
+`fetched_at` on the record is when the content was last confirmed. A page counts
+as changed when its text, links or pictures change, not its markup. Clocks and
+countdowns are ignored; a visitor counter or "3 hours ago" still counts.
+`manifest.json` has the totals under `changes`.
+
+To see where something came from, or what a page said before:
+
+```bash
+uv run engine history https://cuet.ac.bd/notices/noc
+```
+
+Do not delete a run to save space without checking that nothing cites it: it may
+hold the only copy of an old version.
 
 ### The decisions are yours
 

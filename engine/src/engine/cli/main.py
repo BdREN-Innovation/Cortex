@@ -74,6 +74,26 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── history ────────────────────────────────────────────────────────────────
+def cmd_history(args: argparse.Namespace) -> int:
+    from engine.crawler import versions
+    from engine.crawler.pipeline import site_name
+
+    site_dir = Path(args.data_root) / "sites" / (args.site or site_name(args.url))
+    found = versions.history(site_dir, args.url)
+
+    if not found:
+        print(f"no capture of {args.url} under {site_dir}")
+        return 1
+
+    for version in found:
+        print(f"version {version.number}")
+        print(f"  first captured  {version.first_seen}  in {version.first_run_id}")
+        print(f"  last confirmed  {version.last_seen}  in {version.last_run_id}")
+        print(f"  saved copy      {site_dir / version.last_run_id / version.content_path}")
+    return 0
+
+
 # ── extract ────────────────────────────────────────────────────────────────
 def cmd_extract(args: argparse.Namespace) -> int:
     from engine.knowledge.documents import ExtractConfig, extract_documents
@@ -193,6 +213,11 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument("--site", help="override the site name in the config")
     crawl.add_argument("--max-pages", type=int, help="override the page budget")
     crawl.set_defaults(func=cmd_crawl)
+
+    history = sub.add_parser("history", help="every captured version of one page or file")
+    history.add_argument("url")
+    history.add_argument("--site", help="folder under data/sites, if not named after the domain")
+    history.set_defaults(func=cmd_history)
 
     extract = sub.add_parser(
         "extract", help="turn a crawl run's captured bytes into documents.jsonl"

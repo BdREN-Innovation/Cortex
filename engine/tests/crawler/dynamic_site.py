@@ -29,7 +29,19 @@ const root = document.getElementById('root');
 const show = (h) => { root.innerHTML = nav + '<main>' + h + '</main>'; };
 const get = (p) => fetch('/api/' + p).then((r) => r.json());
 const routes = {
-  '/': () => show('<h1>Welcome</h1><p>Test University was founded in 1968.</p>'),
+  '/': () => {
+    show(`<h1>Welcome</h1><p>Test University was founded in 1968.</p>
+      <p><b id="count">0</b> students</p>
+      <p>Admission closes in <b>7</b> minutes <b id="clock"></b> seconds</p>`);
+    let n = 0;
+    const counter = setInterval(() => {
+      document.getElementById('count').textContent = (n += 100);
+      if (n === 2500) clearInterval(counter);
+    }, 80);
+    setInterval(() => {
+      document.getElementById('clock').textContent = Math.floor(Date.now() / 1000) % 1000;
+    }, 1000);
+  },
   '/faculty': async () => {
     show('');
     const people = await get('faculty');

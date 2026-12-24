@@ -8,6 +8,7 @@ saying why everything else was left out.
 Raw HTML is preserved exactly as fetched. A normalized representation is used
 only for page-change detection so volatile HTML such as scripts, comments,
 nonces, and formatting differences do not create unnecessary change events.
+Every record carries its version, see versions.py.
 
 Turning captured bytes into documents is engine extract, which Team B owns.
 
@@ -29,10 +30,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
-from bs4 import BeautifulSoup, Comment
 
 from engine.contracts.documents import CrawlManifest, CrawledPage, make_doc_id
-from engine.crawler import sitemap, skips
+from engine.crawler import sitemap, skips, versions
 from engine.crawler.discover import discover, is_document_url
 from engine.crawler.fetcher import FetchPolicy, Fetcher
 from engine.crawler.frontier import Frontier, ScopeRules, canonicalize
@@ -417,314 +417,6 @@ def _sha256(value: str) -> str:
     ).hexdigest()
 
 
-def _normalize_html_for_change_detection(html: str) -> str:
-    """Create a stable representation of HTML for change detection.
-
-    Raw HTML is never modified on disk.
-
-    The normalized representation removes common volatile content that can
-    change between requests even when the useful page itself has not changed.
-
-    This is crawler-level change detection only. It is not semantic document
-    extraction, which belongs to Team B.
-    """
-
-    try:
-        soup = BeautifulSoup(
-            html,
-            "html.parser",
-        )
-
-        # Scripts/styles commonly contain timestamps, analytics identifiers,
-        # generated bundles, session information, and other volatile values.
-        for tag in soup.find_all(
-            [
-                "script",
-                "style",
-                "noscript",
-            ]
-        ):
-            tag.decompose()
-
-        # HTML comments can contain build timestamps or server-side debug data.
-        for comment in soup.find_all(
-            string=lambda value: isinstance(
-                value,
-                Comment,
-            )
-        ):
-            comment.extract()
-
-        # Remove attributes that are commonly generated per request/session.
-        volatile_attributes = {
-            "nonce",
-            "integrity",
-            "crossorigin",
-        }
-
-        for tag in soup.find_all(True):
-            for attribute in list(
-                tag.attrs.keys()
-            ):
-                attribute_lower = (
-                    attribute.lower()
-                )
-
-                if (
-                    attribute_lower
-                    in volatile_attributes
-                ):
-                    del tag.attrs[attribute]
-
-                    continue
-
-                # Framework-generated IDs frequently change without the
-                # actual page content changing.
-                if attribute_lower in {
-                    "data-reactid",
-                    "data-reactroot",
-                }:
-                    del tag.attrs[attribute]
-
-        normalized = str(soup)
-
-        # Whitespace differences caused by rendering/template formatting
-        # should not count as content changes.
-        normalized = re.sub(
-            r">\s+<",
-            "><",
-            normalized,
-        )
-
-        normalized = re.sub(
-            r"\s+",
-            " ",
-            normalized,
-        )
-
-        return normalized.strip()
-
-    except Exception as exc:
-        log.warning(
-            "HTML normalization failed; "
-            "using whitespace normalization only: %s",
-            exc,
-        )
-
-        return re.sub(
-            r"\s+",
-            " ",
-            html,
-        ).strip()
-
-
-def _raw_content_hash(html: str) -> str:
-    """Hash the exact raw HTML."""
-
-    return _sha256(html)
-
-
-def _normalized_content_hash(html: str) -> str:
-    """Hash normalized HTML for change detection."""
-
-    normalized = (
-        _normalize_html_for_change_detection(
-            html
-        )
-    )
-
-    return _sha256(normalized)
-
-
-def _load_previous_page_hashes(
-    out_root: str | Path,
-    site: str,
-    current_run_id: str,
-) -> dict[str, str]:
-    """Load normalized hashes from the latest useful previous crawl.
-
-    If the previous run predates normalized hashing, its saved raw HTML is
-    loaded and normalized on the fly. This lets existing crawl data become
-    the baseline without requiring another full reset crawl.
-    """
-
-    site_dir = (
-        Path(out_root)
-        / "sites"
-        / site
-    )
-
-    if not site_dir.exists():
-        return {}
-
-    try:
-        previous_runs = sorted(
-            (
-                path
-                for path in site_dir.iterdir()
-                if path.is_dir()
-                and path.name != current_run_id
-            ),
-            key=lambda path: path.name,
-            reverse=True,
-        )
-
-    except OSError as exc:
-        log.warning(
-            "Could not inspect previous runs "
-            "for site %s: %s",
-            site,
-            exc,
-        )
-
-        return {}
-
-    for previous_run in previous_runs:
-        pages_path = (
-            previous_run
-            / "pages.jsonl"
-        )
-
-        if not pages_path.exists():
-            continue
-
-        hashes: dict[str, str] = {}
-
-        try:
-            with pages_path.open(
-                "r",
-                encoding="utf-8",
-            ) as handle:
-
-                for line in handle:
-                    line = line.strip()
-
-                    if not line:
-                        continue
-
-                    try:
-                        record = json.loads(
-                            line
-                        )
-
-                    except json.JSONDecodeError:
-                        continue
-
-                    canonical_url = (
-                        record.get(
-                            "canonical_url"
-                        )
-                    )
-
-                    if not canonical_url:
-                        continue
-
-                    # Downloaded files have rows too, but no HTML to compare.
-                    if "html" not in str(
-                        record.get("content_type") or "text/html"
-                    ):
-                        continue
-
-                    try:
-                        canonical_key = (
-                            canonicalize(
-                                str(
-                                    canonical_url
-                                )
-                            )
-                        )
-
-                    except ValueError:
-                        continue
-
-                    meta = (
-                        record.get("meta")
-                        or {}
-                    )
-
-                    # Preferred path: previous run already has normalized
-                    # change-detection hashes.
-                    normalized_hash = (
-                        meta.get(
-                            "normalized_content_sha256"
-                        )
-                    )
-
-                    if normalized_hash:
-                        hashes[
-                            canonical_key
-                        ] = str(
-                            normalized_hash
-                        )
-
-                        continue
-
-                    # Compatibility path for our previous implementation:
-                    # derive a normalized hash from saved raw HTML.
-                    content_path = (
-                        record.get(
-                            "content_path"
-                        )
-                    )
-
-                    if not content_path:
-                        continue
-
-                    raw_html_path = (
-                        previous_run
-                        / str(content_path)
-                    )
-
-                    if not raw_html_path.exists():
-                        continue
-
-                    try:
-                        previous_html = (
-                            raw_html_path.read_text(
-                                encoding="utf-8",
-                                errors="replace",
-                            )
-                        )
-
-                    except OSError:
-                        continue
-
-                    hashes[
-                        canonical_key
-                    ] = (
-                        _normalized_content_hash(
-                            previous_html
-                        )
-                    )
-
-        except OSError as exc:
-            log.warning(
-                "Could not read previous crawl %s: %s",
-                pages_path,
-                exc,
-            )
-
-            continue
-
-        if hashes:
-            log.info(
-                "Loaded %d normalized page hashes "
-                "from previous run %s",
-                len(hashes),
-                previous_run.name,
-            )
-
-            return hashes
-
-    log.info(
-        "No previous page hashes found "
-        "for site %s",
-        site,
-    )
-
-    return {}
-
-
 def _page_address(canonical_tag: str, page_url: str, rules: ScopeRules) -> str:
     """Which address identifies a page: its canonical tag, unless that is a mistake.
 
@@ -774,14 +466,6 @@ async def crawl_async(
         )
     )
 
-    previous_page_hashes = (
-        _load_previous_page_hashes(
-            out_root=out_root,
-            site=config.site,
-            current_run_id=run_id,
-        )
-    )
-
     run_dir = (
         Path(out_root)
         / "sites"
@@ -801,6 +485,8 @@ async def crawl_async(
         parents=True,
         exist_ok=True,
     )
+
+    previous_versions = versions.latest(run_dir.parent, exclude_run_id=run_id)
 
     started_at = _utcnow()
 
@@ -840,6 +526,7 @@ async def crawl_async(
     written_canonical_urls: set[str] = set()
 
     sitemap_found = 0
+    file_changes: Counter[str] = Counter()
     pages_fetched = 0
     pages_written = 0
     pages_skipped = 0
@@ -1128,30 +815,9 @@ async def crawl_async(
 
                         continue
 
-                    raw_hash = _raw_content_hash(
+                    raw_hash = _sha256(
                         raw_page.html
                     )
-
-                    normalized_hash = (
-                        _normalized_content_hash(
-                            raw_page.html
-                        )
-                    )
-
-                    previous_normalized_hash = (
-                        previous_page_hashes.get(
-                            canonical_url
-                        )
-                    )
-
-                    if previous_normalized_hash is None:
-                        change_status = "new"
-
-                    elif previous_normalized_hash == normalized_hash:
-                        change_status = "unchanged"
-
-                    else:
-                        change_status = "changed"
 
                     page_id = make_doc_id(
                         canonical_url
@@ -1273,24 +939,16 @@ async def crawl_async(
                                 "X-Cortex-Render-Notes", ""
                             ),
 
-                            # Kept for compatibility with the first
-                            # change-detection implementation.
-                            "content_sha256": (
-                                raw_hash
-                            ),
-
-                            "raw_content_sha256": (
-                                raw_hash
-                            ),
-
-                            "normalized_content_sha256": (
-                                normalized_hash
-                            ),
-
-                            "change_status": (
-                                change_status
-                            ),
+                            "content_sha256": raw_hash,
                         },
+                    )
+
+                    change_status = versions.stamp(
+                        page_record.meta,
+                        versions.fingerprint(raw_page.html),
+                        previous_versions.get(canonical_url),
+                        run_id,
+                        page_record.fetched_at,
                     )
 
                     pages.append(
@@ -1312,7 +970,7 @@ async def crawl_async(
                         pages_unchanged += 1
 
                     log.debug(
-                        "Normalized change status: "
+                        "Change status: "
                         "%s -> %s",
                         canonical_url,
                         change_status,
@@ -1433,6 +1091,15 @@ async def crawl_async(
                                 continue
 
                             documents_saved += 1
+
+                            file_status = versions.stamp(
+                                outcome.meta,
+                                outcome.meta["content_sha256"],
+                                previous_versions.get(outcome.canonical_url),
+                                run_id,
+                                outcome.fetched_at,
+                            )
+                            file_changes[file_status] += 1
 
                             assets_saved[
                                 document_url
@@ -1585,6 +1252,17 @@ async def crawl_async(
                 "assets_saved": (
                     manifest.assets_saved
                 ),
+                "changes": {
+                    "pages": {
+                        "new": pages_new,
+                        "changed": pages_changed,
+                        "unchanged": pages_unchanged,
+                    },
+                    "files": {
+                        status: file_changes[status]
+                        for status in ("new", "changed", "unchanged")
+                    },
+                },
                 "pages_by_fetcher": pages_by_fetcher,
                 "sitemap_urls_found": sitemap_found,
                 "documents_parsed": (
