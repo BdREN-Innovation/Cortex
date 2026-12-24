@@ -63,6 +63,9 @@ from engine.knowledge.store import (
 
 log = logging.getLogger(__name__)
 
+# Raise this when files are read in a new way: every page is then read again.
+READER = "2"
+
 # More of the index than this disappearing at once is more likely a broken site
 # or a "down for maintenance" page than a real clear-out.
 MAX_LOSS = 0.2
@@ -390,7 +393,7 @@ def _read_site(
             continue
 
         keys[url] = key = _hash(
-            "doc", url, version.fingerprint, version.content_path.rsplit(".", 1)[-1],
+            "doc", READER, url, version.fingerprint, version.content_path.rsplit(".", 1)[-1],
             asdict(extract), private.RULES,
         )
         known = None if rebuild else cache.doc(key)

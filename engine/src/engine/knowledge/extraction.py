@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, NavigableString, Tag
 
+from engine.knowledge.tables import flatten, html_grid
+
 STRIP_TAGS = ["script", "style", "noscript", "template", "svg", "iframe", "form"]
 CHROME_TAGS = ["nav", "header", "footer", "aside"]
 MAIN_SELECTORS = ["main", "article", "[role=main]", "#content", ".content", "#main"]
@@ -23,7 +25,7 @@ class Extracted:
     text: str
     section_path: list[str] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
-    tables: list[dict] = field(default_factory=list)
+    tables: list[list[list[str]]] = field(default_factory=list)  # rows of cells
 
 
 def rows_to_markdown(rows: list[list[str]]) -> str:
@@ -32,7 +34,7 @@ def rows_to_markdown(rows: list[list[str]]) -> str:
     width = max(len(r) for r in rows)
     norm = []
     for r in rows:
-        cells = ["" if c is None else str(c).replace("|", "\\|").replace("\n", " ").strip() for c in r]
+        cells = ["" if c is None else " ".join(str(c).replace("|", "\\|").split()) for c in r]
         cells += [""] * (width - len(cells))
         norm.append(cells)
     header, *body = norm
@@ -42,17 +44,17 @@ def rows_to_markdown(rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
-def table_to_markdown(table: Tag) -> str:
-    rows: list[list[str]] = []
-    for tr in table.find_all("tr"):
-        cells: list[str] = []
-        for cell in tr.find_all(["td", "th"]):
-            text = cell.get_text(" ", strip=True)
-            colspan = int(cell.get("colspan", 1) or 1)
-            cells.extend([text] * colspan)  # repeat merged cell across columns
-        if cells:
-            rows.append(cells)
-    return rows_to_markdown(rows)
+def read_table(table: Tag) -> tuple[list[str], list[list[str]]]:
+    """(titles, rows) of an HTML table, or no rows if it only lays out the page."""
+    if table.find("table"):
+        return [], []
+    titles, rows = flatten(html_grid(table))
+    if len(rows) < 2 or len(rows[0]) < 2:
+        return [], []
+    caption = table.find("caption")
+    if caption is not None:
+        titles.insert(0, " ".join(caption.get_text(" ").split()))
+    return [title for title in titles if title], rows
 
 
 def _extract_breadcrumb(soup: BeautifulSoup, override_selector: str) -> list[str]:
@@ -114,12 +116,13 @@ def extract(html: str, url: str, selectors: SiteSelectors | None = None) -> Extr
         # could get blanked out entirely.
         root = soup.body or soup
 
-    tables: list[dict] = []
-    for i, table in enumerate(root.find_all("table")):
-        md = table_to_markdown(table)
-        if md:
-            tables.append({"index": i, "markdown": md})
-            table.replace_with(NavigableString("\n" + md + "\n"))
+    tables: list[list[list[str]]] = []
+    for table in root.find_all("table"):
+        titles, rows = read_table(table)
+        if rows:
+            tables.append(rows)
+            block = "\n".join([*titles, rows_to_markdown(rows)])
+            table.replace_with(NavigableString("\n" + block + "\n"))
 
     for img in root.find_all("img"):
         alt = (img.get("alt") or "").strip()

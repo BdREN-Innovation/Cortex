@@ -16,6 +16,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from engine.knowledge.extraction import rows_to_markdown
+from engine.knowledge.tables import docx_grid, flatten
+
 from .pdf import (
     extract_pymupdf,
     extract_pdfplumber,
@@ -123,7 +126,13 @@ def extract_docx(path: str) -> tuple[str, list]:
                 text_parts.append(para.text)
         elif element.tag.endswith('}tbl'):
             table = next(t for t in doc.tables if t._tbl == element)
-            tables.append([[cell.text.strip() for cell in row.cells] for row in table.rows])
+            titles, rows = flatten(grid := docx_grid(table))
+            if len(rows) < 2 or len(rows[0]) < 2:  # a letterhead or signature block
+                cells = {id(cell): cell.text for row in grid for cell in row if cell.text}
+                text_parts.extend(cells.values())
+                continue
+            tables.append(rows)
+            text_parts.extend([*titles, rows_to_markdown(rows)])
 
     return "\n".join(text_parts), tables
 

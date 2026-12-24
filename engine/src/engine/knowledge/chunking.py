@@ -6,224 +6,276 @@ will choose.
 
 TEAM B OWNS THIS FILE.
 
-Decisions you own
------------------
-This file has more genuinely open questions than anything else in the pipeline,
-and it matters more than your embedding model. Decide these deliberately, and
-be able to defend them with Team C's numbers.
+How it is done here
+-------------------
+Docling's `HybridChunker` does the cutting. It keeps to a number of tokens, cuts
+at headings, paragraphs and sentences before it cuts anywhere else, and starts
+each chunk with the headings it is under. A table is cut between rows, and each
+part starts with the column names. A row too long for one chunk is written as
+`name: value` pairs instead.
 
-* Where do you split? Sentences, paragraphs, headings, a fixed character count?
-  A split mid-sentence produces a chunk that means nothing on its own.
-* How big is a chunk? Too small and an answer straddles two of them so neither
-  scores well; too large and the one relevant sentence is diluted.
-* Do chunks overlap? By how much? Overlap catches straddling answers and costs
-  you index size and embedding spend.
-* Do you count tokens properly or approximate from characters? A real tokenizer
-  is exact and adds a dependency; a ratio is close enough for deciding where to
-  cut. Which do you actually need?
-* What happens to a document shorter than one chunk? To a trailing fragment of
-  four words?
-* A markdown table is in the text. Splitting one down the middle produces two
-  useless halves — does your splitter know that?
-
+It works on Docling's own kind of document. `CleanDocument.text` is turned into
+one here, so web pages, scans read by OCR and Office files are all cut the same
+way. Column names are expected in the first row of a table: `tables.py` sees to
+that when the file is read.
 """
-
 
 from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+
+from docling_core.transforms.chunker.hierarchical_chunker import (
+    ChunkingDocSerializer,
+    ChunkingSerializerProvider,
+)
+from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
+from docling_core.transforms.chunker.tokenizer.base import BaseTokenizer
+from docling_core.transforms.serializer.common import create_ser_result
+from docling_core.transforms.serializer.markdown import (
+    MarkdownTableSerializer,
+    MarkdownTextSerializer,
+)
+from docling_core.types.doc.document import DoclingDocument, TableData
+from docling_core.types.doc.labels import DocItemLabel
 
 from engine.contracts.documents import Chunk, CleanDocument
 
 
 @dataclass
 class ChunkConfig:
+    # The most a chunk may hold, headings included. Embedding models cut off or
+    # refuse what is over their own limit: 512 for Cohere's v3 models.
     target_tokens: int = 350
-    overlap_tokens: int = 60
+    # Chunks do not overlap: each repeats its headings instead. Read from older
+    # configs, and not used.
+    overlap_tokens: int = 0
+    # A chunk smaller than this joins the one before it, if both fit in one.
     min_tokens: int = 40
+    # Hugging Face name of the tokenizer to count with. Empty: `estimate_tokens`.
+    tokenizer: str = ""
 
 
-# No tokenizer library in the project (see parsers.py's own note on this).
-# chars/4 is the standard rough English-text approximation; good enough for
-# deciding *where* to cut, not for exact billing. Revisit against Team C's
-# golden set if retrieval quality suggests chunk sizes are consistently off.
-_CHARS_PER_TOKEN = 4
+# ── Counting tokens ────────────────────────────────────────────────────────
+
+# Embedding model -> its tokenizer. Any other model is counted by estimate.
+_TOKENIZERS = {
+    "embed-multilingual-v3.0": "FacebookAI/xlm-roberta-base",
+    "embed-multilingual-light-v3.0": "FacebookAI/xlm-roberta-base",
+}
+
+_PIECE = re.compile(r"([A-Za-z]+)|(\d+)|([^\W\d_]+(?:[\u0981-\u09e3]+[^\W\d_]*)*)|(\s?[^\w\s]|_)")
+
+
+def tokenizer_for(embedding_model: str) -> str:
+    return _TOKENIZERS.get(embedding_model, "")
 
 
 def estimate_tokens(text: str) -> int:
-    return max(1, len(text) // _CHARS_PER_TOKEN)
+    """Tokens without a tokenizer, which would have to be downloaded.
 
-
-_TABLE_BLOCK_RE = re.compile(r"(?:^\|.*\|$\n?)+", re.MULTILINE)
-
-
-def _protected_spans(text: str) -> list[tuple[int, int]]:
-    """(start, end) offsets of markdown table blocks — never split through
-    these. Docs from pymupdf have no tables; docs from
-    pdfplumber_positioned render tables as inline |...| markdown."""
-    return [m.span() for m in _TABLE_BLOCK_RE.finditer(text)]
-
-
-def _split_paragraphs(text: str) -> list[tuple[int, int]]:
-    """Blank-line-separated spans, with table blocks carved out as their
-    own atomic paragraph even when flush against adjacent text."""
-    protected = _protected_spans(text)
-    spans = []
-    pos = 0
-    for m in re.finditer(r"\n\s*\n", text):
-        if m.start() > pos:
-            spans.append((pos, m.start()))
-        pos = m.end()
-    if pos < len(text):
-        spans.append((pos, len(text)))
-
-    final_spans = []
-    for start, end in spans:
-        overlapping = [(ts, te) for ts, te in protected if ts < end and te > start]
-        if not overlapping:
-            final_spans.append((start, end))
-            continue
-        cursor = start
-        for ts, te in sorted(overlapping):
-            if ts > cursor:
-                final_spans.append((cursor, ts))
-            final_spans.append((max(ts, start), min(te, end)))
-            cursor = te
-        if cursor < end:
-            final_spans.append((cursor, end))
-
-    return [(s, e) for s, e in final_spans if text[s:e].strip()]
-
-def _is_table_text(text: str) -> bool:
-    lines = [l for l in text.strip().split("\n") if l.strip()]
-    if not lines:
-        return False
-    return sum(1 for l in lines if l.strip().startswith("|")) / len(lines) > 0.8
-
-
-def _split_table_rows(text: str, start_offset: int, config: ChunkConfig) -> list[tuple[int, int]]:
-    chunks = []
-    cur_start = None
-    cur_end = None
-    cur_tokens = 0
-    pos = 0
-    for line in text.splitlines(keepends=True):
-        s, e = pos, pos + len(line)
-        pos = e
-        if not line.strip():
-            continue
-        row_tokens = estimate_tokens(line)
-        if cur_start is not None and cur_tokens + row_tokens > config.target_tokens:
-            chunks.append((start_offset + cur_start, start_offset + cur_end))
-            cur_start = None
-            cur_tokens = 0
-        if cur_start is None:
-            cur_start = s
-        cur_end = e
-        cur_tokens += row_tokens
-    if cur_start is not None:
-        chunks.append((start_offset + cur_start, start_offset + cur_end))
-    return chunks
-
-def _split_oversized(text: str, start_offset: int, config: ChunkConfig) -> list[tuple[int, int]]:
-    """Fallback for a single paragraph that alone exceeds target_tokens
-    (a huge table, or a genuinely long paragraph). Splits on sentence
-    boundaries where possible; falls back to a raw char cut only if a
-    'sentence' itself is still oversized (e.g. a table block)."""
-    if _is_table_text(text):
-      return _split_table_rows(text, start_offset, config)
-    sentences = [(m.start(), m.end()) for m in re.finditer(r"[^.!?\n]+[.!?]?\s*", text)] or [(0, len(text))]
-    spans = []
-    cur_start = 0
-    cur_tokens = 0
-    for s_start, s_end in sentences:
-        seg_tokens = estimate_tokens(text[s_start:s_end])
-        if cur_tokens and cur_tokens + seg_tokens > config.target_tokens:
-            spans.append((cur_start, s_start))
-            cur_start = s_start
-            cur_tokens = 0
-        cur_tokens += seg_tokens
-    spans.append((cur_start, len(text)))
-
-    # Raw char fallback for any span still oversized (single giant "sentence")
-    out = []
-    for s, e in spans:
-        if estimate_tokens(text[s:e]) <= config.target_tokens * 1.5 or e - s < 200:
-            out.append((s, e))
-            continue
-        step_chars = config.target_tokens * _CHARS_PER_TOKEN
-        i = s
-        while i < e:
-            j = min(i + step_chars, e)
-            out.append((i, j))
-            i = j
-    return [(start_offset + s, start_offset + e) for s, e in out]
-
-
-def _pack_paragraphs(text: str, paragraphs: list[tuple[int, int]], config: ChunkConfig) -> list[tuple[int, int]]:
-    """Packs paragraphs up to target_tokens, splitting only the paragraphs
-    that alone exceed it. Adjacent chunks overlap by pulling trailing
-    paragraphs from the previous chunk forward, up to overlap_tokens."""
-    atomic: list[tuple[int, int]] = []
-    for p_start, p_end in paragraphs:
-        p_tokens = estimate_tokens(text[p_start:p_end])
-        if p_tokens > config.target_tokens:
-            atomic.extend(_split_oversized(text[p_start:p_end], p_start, config))
+    Checked against the tokenizer of Cohere's multilingual model on CUET's pages
+    and files. Characters divided by four, the usual guess, is less than half of
+    the real number for tables and Bangla.
+    """
+    total = 0
+    for latin, digits, letters, symbol in _PIECE.findall(text):
+        if latin:
+            total += 1 + (len(latin) - 1) // 4
+        elif digits:
+            total += (len(digits) + 1) // 2
+        elif letters:
+            total += 1 + (len(letters) - 1) // 4
         else:
-            atomic.append((p_start, p_end))
+            total += len(symbol)
+    return max(1, total)
 
-    chunks: list[tuple[int, int]] = []
-    i = 0
-    n = len(atomic)
-    prev_max_atom_idx = -1  # last atom index included in the previously emitted chunk
-    while i < n:
-        cur_start = atomic[i][0]
-        cur_end = atomic[i][1]
-        cur_tokens = estimate_tokens(text[cur_start:cur_end])
-        j = i + 1
-        while j < n:
-            seg_tokens = estimate_tokens(text[atomic[j][0]:atomic[j][1]])
-            if cur_tokens + seg_tokens > config.target_tokens:
-                break
-            cur_end = atomic[j][1]
-            cur_tokens += seg_tokens
-            j += 1
 
-        # Guard against a chunk that is pure overlap - every atom in it was
-        # already included in the previous chunk, making it a literal
-        # substring of its neighbor. Force in the next atom so it always
-        # contributes new content, even past target_tokens.
-        if j - 1 <= prev_max_atom_idx and j < n:
-            cur_end = atomic[j][1]
-            cur_tokens += estimate_tokens(text[atomic[j][0]:atomic[j][1]])
-            j += 1
+@lru_cache(maxsize=4)
+def _counter(tokenizer: str) -> Callable[[str], int]:
+    if not tokenizer:
+        return estimate_tokens
 
-        chunks.append((cur_start, cur_end))
-        prev_max_atom_idx = j - 1
+    from tokenizers import Tokenizer
 
-        if j >= n:
-            break
+    # Not replaced by the estimate if this fails: chunks cut in another way
+    # would all have to be embedded again.
+    loaded = Tokenizer.from_pretrained(tokenizer)
+    loaded.no_truncation()
+    return lambda text: len(loaded.encode(text, add_special_tokens=False).ids)
 
-        # Overlap: walk backward from j to find how many trailing atomic
-        # spans from this chunk fit within overlap_tokens, and resume from
-        # there instead of j, so the next chunk repeats that tail.
-        if cur_tokens <= config.overlap_tokens:
-            i = j
+
+class _Tokens(BaseTokenizer):
+    count: Callable[[str], int]
+    limit: int
+
+    def count_tokens(self, text: str) -> int:
+        return self.count(text) if text else 0
+
+    def get_max_tokens(self) -> int:
+        return self.limit
+
+    def get_tokenizer(self) -> Any:
+        return self.count
+
+
+# ── CleanDocument.text -> Docling's document ───────────────────────────────
+
+_HEADING = re.compile(r"(#{1,6})\s+(\S.*)")
+# A longer "column name" is a paragraph in a table that only lays out the page.
+MAX_NAME_TOKENS = 100
+_ROW = r"\|.*\|[ \t]*$"
+_RULE = r"\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$"
+# A row with a rule under it starts the next table, even with no line between.
+_BLOCK = re.compile(
+    rf"(?P<table>^{_ROW}\n{_RULE}(?:\n{_ROW}(?!\n{_RULE}))*)"
+    r"|(?P<heading>^#{1,6}[ \t]+\S.*$)",
+    re.MULTILINE,
+)
+
+
+def _blocks(text: str) -> Iterator[tuple[str, int, str]]:
+    """(kind, offset, text) of each table, heading and paragraph, in order."""
+
+    def paragraphs(start: int, end: int) -> Iterator[tuple[str, int, str]]:
+        for found in re.finditer(r"\S(?:.|\n(?!\s*\n))*", text[start:end]):
+            yield "text", start + found.start(), found.group().rstrip()
+
+    position = 0
+    for block in _BLOCK.finditer(text):
+        yield from paragraphs(position, block.start())
+        yield str(block.lastgroup), block.start(), block.group()
+        position = block.end()
+    yield from paragraphs(position, len(text))
+
+
+def _is_layout(table: str) -> bool:
+    """Not data: one column, one row, or whole paragraphs where names would be."""
+    first, *rest = table.split("\n")
+    names = _cells(first)
+    return len(names) < 2 or len(rest) < 2 or max(map(estimate_tokens, names)) > MAX_NAME_TOKENS
+
+
+def _cells(row: str) -> list[str]:
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", row.strip()[1:-1])]
+
+
+def _is_too_wide(table: str, count: Callable[[str], int], limit: int) -> bool:
+    names, rule, *rows = table.split("\n")
+    fixed = count(f"{names}\n{rule}\n")
+    return any(fixed + count(row) > limit for row in rows)
+
+
+def _records(table: str, count: Callable[[str], int], limit: int) -> Iterator[str]:
+    """`Name: value; Name: value` for each row, starting every part with the first.
+
+    Docling would cut such a table between columns, and all parts but one would
+    no longer say which row they are about.
+    """
+    first, _, *rows = table.split("\n")
+    names = _cells(first)
+    for row in rows:
+        pairs = [f"{n}: {c}" if n else c for n, c in zip(names, _cells(row)) if c]
+        if not pairs:
             continue
+        record = pairs[0]
+        for pair in pairs[1:]:
+            if record != pairs[0] and count(f"{record}; {pair}") > limit:
+                yield record
+                record = pairs[0]
+            record += f"; {pair}"
+        yield record
 
-        back = j - 1
-        overlap_tok = 0
-        while back > i:
-            seg_tokens = estimate_tokens(text[atomic[back][0]:atomic[back][1]])
-            if overlap_tok + seg_tokens > config.overlap_tokens:
-                break
-            overlap_tok += seg_tokens
-            back -= 1
-        i = max(back + 1, i + 1)  # always make progress
 
-    return chunks
+class _AsWritten(MarkdownTextSerializer):
+    """The text is Markdown already, so nothing in it is escaped again."""
+
+    def serialize(self, *, item, doc_serializer, doc, **kwargs):
+        return create_ser_result(text=item.text, span_source=item)
+
+
+class _TableAsWritten(MarkdownTableSerializer):
+    def __init__(self, texts: dict[str, str]):
+        self._texts = texts
+
+    def serialize(self, *, item, doc_serializer, doc, **kwargs):
+        return create_ser_result(text=self._texts[item.self_ref], span_source=item)
+
+
+class _Provider(ChunkingSerializerProvider):
+    def __init__(self, tables: dict[str, str]):
+        self._tables = tables
+
+    def get_serializer(self, doc: DoclingDocument) -> ChunkingDocSerializer:
+        return ChunkingDocSerializer(
+            doc=doc,
+            text_serializer=_AsWritten(),
+            table_serializer=_TableAsWritten(texts=self._tables),
+        )
+
+
+def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
+    """(text, offsets of the blocks it came from) of each chunk."""
+    count = _counter(config.tokenizer)
+    doc = DoclingDocument(name="document")
+    offsets: dict[str, int] = {}
+    tables: dict[str, str] = {}
+
+    def add_text(words: str, offset: int) -> None:
+        if words:
+            offsets[doc.add_text(label=DocItemLabel.TEXT, text=words).self_ref] = offset
+
+    for kind, offset, block in _blocks(text):
+        if kind == "table" and _is_layout(block):
+            names, _, *rows = block.split("\n")
+            cells = [cell for row in (names, *rows) for cell in _cells(row) if cell]
+            add_text("\n".join(cells), offset)
+            continue
+        if kind == "table" and _is_too_wide(block, count, config.target_tokens):
+            for record in _records(block, count, config.target_tokens // 2):
+                add_text(record, offset)
+            continue
+        if kind == "table":
+            item = doc.add_table(data=TableData(num_rows=0, num_cols=0, table_cells=[]))
+            tables[item.self_ref] = block
+        elif kind == "heading":
+            marks, words = _HEADING.fullmatch(block.strip()).groups()
+            # Headings are repeated on each chunk, and Docling drops all of them
+            # when they do not fit. A long one is a paragraph.
+            if count(words) > config.target_tokens // 6:
+                add_text(words, offset)
+                continue
+            item = doc.add_heading(text=words, level=len(marks))
+        else:
+            add_text(block, offset)
+            continue
+        offsets[item.self_ref] = offset
+
+    chunker = HybridChunker(
+        tokenizer=_Tokens(count=count, limit=config.target_tokens),
+        serializer_provider=_Provider(tables),
+        always_emit_headings=True,
+    )
+    pieces: list[tuple[str, list[int]]] = []
+    for chunk in chunker.chunk(doc):
+        piece = chunker.contextualize(chunk).strip()
+        origins = [offsets[item.self_ref] for item in chunk.meta.doc_items]
+        if not piece:
+            continue
+        if pieces and min(count(piece), count(pieces[-1][0])) < config.min_tokens:
+            joined = f"{pieces[-1][0]}\n\n{piece}"
+            if count(joined) <= config.target_tokens:
+                pieces[-1] = (joined, pieces[-1][1] + origins)
+                continue
+        pieces.append((piece, origins))
+    return pieces
+
+
+# ── Chunks ─────────────────────────────────────────────────────────────────
 
 
 def _chunk_id(doc_id: str, ordinal: int) -> str:
@@ -232,55 +284,39 @@ def _chunk_id(doc_id: str, ordinal: int) -> str:
     return hashlib.sha256(f"{doc_id}:{ordinal}".encode("utf-8")).hexdigest()[:16]
 
 
+def _page_span(page_offsets: list[list[int]], origins: list[int]) -> dict:
+    """The file pages a chunk covers, so a citation can say "page 4"."""
+    pages = [
+        [page for offset, page in page_offsets if offset <= origin][-1:] for origin in origins
+    ]
+    found = [page for on in pages for page in on]
+    return {"page_start": min(found), "page_end": max(found)} if found else {}
+
+
 def chunk_document(doc: CleanDocument, config: ChunkConfig | None = None) -> list[Chunk]:
     config = config or ChunkConfig()
-    text = doc.text
-
-    if not text.strip():
+    if not doc.text.strip():
         return []
 
-    if estimate_tokens(text) <= config.target_tokens:
-        spans = [(0, len(text))]
-    else:
-        paragraphs = _split_paragraphs(text)
-        spans = _pack_paragraphs(text, paragraphs, config)
+    # Offsets describe the whole document; each chunk keeps only its own pages.
+    meta = {key: value for key, value in doc.meta.items() if key != "page_offsets"}
+    page_offsets = doc.meta.get("page_offsets") or []
+    count = _counter(config.tokenizer)
 
-    # Merge a trailing fragment under min_tokens into the previous chunk
-    # rather than shipping a near-empty chunk that can't score well on its own.
-        # Merge any chunk under min_tokens into a neighbor, rather than shipping
-    # near-empty chunks that can't score well on their own. Prefer merging
-    # into the previous chunk; if the very first chunk is undersized (no
-    # previous chunk to absorb it into), merge it forward instead.
-    if len(spans) > 1:
-        merged: list[tuple[int, int]] = [spans[0]]
-        for start, end in spans[1:]:
-            if estimate_tokens(text[start:end]) < config.min_tokens:
-                prev_start, prev_end = merged[-1]
-                merged[-1] = (prev_start, end)
-            else:
-                merged.append((start, end))
-        if len(merged) > 1 and estimate_tokens(text[merged[0][0]:merged[0][1]]) < config.min_tokens:
-            second_start, second_end = merged[1]
-            merged = [(merged[0][0], second_end)] + merged[2:]
-        spans = merged
-
-    chunks = []
-    for ordinal, (start, end) in enumerate(spans):
-        chunk_text = text[start:end].strip()
-        if not chunk_text:
-            continue
-        chunks.append(Chunk(
+    return [
+        Chunk(
             chunk_id=_chunk_id(doc.doc_id, ordinal),
             doc_id=doc.doc_id,
-            text=chunk_text,
+            text=text,
             ordinal=ordinal,
             canonical_url=doc.canonical_url,
             title=doc.title,
             section_path=doc.section_path,
-            token_estimate=estimate_tokens(chunk_text),
-            meta=doc.meta,
-        ))
-    return chunks
+            token_estimate=count(text),
+            meta={**meta, **_page_span(page_offsets, origins)},
+        )
+        for ordinal, (text, origins) in enumerate(_cut(doc.text, config))
+    ]
 
 
 def chunk_documents(docs: list[CleanDocument], config: ChunkConfig | None = None) -> list[Chunk]:
