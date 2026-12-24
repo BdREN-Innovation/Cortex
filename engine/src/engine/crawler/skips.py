@@ -10,7 +10,7 @@ TEAM A OWNS THIS FILE.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 # robots.txt disallows it for our User-Agent.
 ROBOTS = "robots"
@@ -27,6 +27,14 @@ MAX_DEPTH = "max_depth"
 INVALID_URL = "invalid_url"
 # No usable response: network error, timeout, or the browser render failed.
 FETCH_FAILED = "fetch_failed"
+# Answered 200, but the page itself says it does not exist.
+SOFT_404 = "soft_404"
+# The JavaScript never filled the page in, even on a second, slower try.
+EMPTY_RENDER = "empty_render"
+# A bot challenge came back instead of the page. The crawler does not evade it.
+BLOCKED = "blocked"
+# A page link that turned out to serve something other than HTML.
+NOT_HTML = "not_html"
 # Its canonical URL was already captured from another address.
 DUPLICATE = "duplicate"
 # Still queued when max_pages was reached.
@@ -57,6 +65,11 @@ class Skip:
     # The page that linked to it, when known. Seeds have none.
     parent_url: str = ""
     depth: int | None = None
+    # Links found on a page that was not kept, so its menu is still followed.
+    # For the crawl only; not written to the record.
+    links: list[str] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        row = asdict(self)
+        del row["links"]
+        return row

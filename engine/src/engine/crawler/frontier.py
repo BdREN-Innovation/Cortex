@@ -47,6 +47,7 @@ def canonicalize(url: str) -> str:
         https://x.test/a?b=2&a=1           -> https://x.test/a?a=1&b=2
         https://x.test//a//b                -> https://x.test/a/b
         https://x.test:443/a                -> https://x.test/a
+        https://x.test/#/people             -> https://x.test/#/people
     """
     parts = urlsplit(url.strip())
 
@@ -100,14 +101,17 @@ def canonicalize(url: str) -> str:
 
     query = urlencode(query_params, doseq=True)
 
-    # URL fragments are client-side anchors and are not separate pages.
+    # A fragment is an anchor within the page, except "#/people" and
+    # "#!/people", which single-page apps use as the address of a page.
+    fragment = parts.fragment if re.match(r"!?/.", parts.fragment) else ""
+
     return urlunsplit(
         (
             scheme,
             hostname,
             path,
             query,
-            "",
+            fragment,
         )
     )
 
@@ -255,6 +259,14 @@ class Frontier:
                 added += 1
 
         return added
+
+    def mark_seen(self, url: str) -> None:
+        """Record a page reached by redirect, so it is not fetched a second time."""
+        canonical_url = canonicalize(url)
+        if canonical_url in self._seen:
+            return
+        self._seen.add(canonical_url)
+        self._skipped.pop(canonical_url, None)
 
     def parent_of(self, url: str) -> str:
         """The page a queued URL was first found on, or "" for a seed."""

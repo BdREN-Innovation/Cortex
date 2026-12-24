@@ -23,7 +23,7 @@ import logging
 import mimetypes
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -32,10 +32,11 @@ import yaml
 from bs4 import BeautifulSoup, Comment
 
 from engine.contracts.documents import CrawlManifest, CrawledPage, make_doc_id
-from engine.crawler import skips
-from engine.crawler.discover import discover
+from engine.crawler import sitemap, skips
+from engine.crawler.discover import discover, is_document_url
 from engine.crawler.fetcher import FetchPolicy, Fetcher
 from engine.crawler.frontier import Frontier, ScopeRules, canonicalize
+from engine.crawler.render import RenderPolicy
 from engine.crawler.skips import Skip
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,38 @@ class AssetPolicy:
 
     download_documents: bool = True
     max_documents: int = 25
+
+
+@dataclass
+class SitemapPolicy:
+    """Whether to use the site's own list of its pages."""
+
+    enabled: bool = True
+    max_files: int = 20
+    max_urls: int = 5000
+
+
+# Second-level labels under which organisations register, as in cuet.ac.bd.
+_REGISTRY_LABELS = {"ac", "co", "com", "edu", "gov", "net", "org", "sch"}
+
+
+def _host_of(url: str) -> str:
+    """A URL's hostname without "www.", which covers both spellings in scope rules."""
+
+    return (urlsplit(url).hostname or "").removeprefix("www.")
+
+
+def site_name(url: str) -> str:
+    """Name a site after its domain: https://www.cuet.ac.bd/ -> cuet."""
+
+    host = _host_of(url)
+    labels = host.split(".")
+
+    if len(labels) < 2 or labels[-1].isdigit():
+        return re.sub(r"[^a-z0-9]+", "-", host).strip("-")
+    if len(labels) >= 3 and labels[-2] in _REGISTRY_LABELS:
+        return labels[-3]
+    return labels[-2]
 
 
 @dataclass
@@ -62,6 +95,44 @@ class CrawlConfig:
     max_pages: int = 200
     fetch: FetchPolicy = field(default_factory=FetchPolicy)
     assets: AssetPolicy = field(default_factory=AssetPolicy)
+    sitemap: SitemapPolicy = field(default_factory=SitemapPolicy)
+
+    def __post_init__(self) -> None:
+        # Without this an empty list would let the crawl follow links anywhere.
+        if not self.allowed_domains:
+            self.allowed_domains = list(
+                dict.fromkeys(host for seed in self.seeds if (host := _host_of(seed)))
+            )
+
+    @classmethod
+    def from_url(cls, url: str) -> "CrawlConfig":
+        """Default settings for a site nobody has written a config for."""
+
+        if "://" not in url:
+            url = f"https://{url}"
+
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError(f"Not a web address: {url}")
+
+        return cls.from_dict(
+            {
+                "site": site_name(url),
+                "seeds": [url],
+                "max_depth": 5,
+                "exclude_patterns": [
+                    r"/(?:login|logout|signin|signup|register|cart)(?:[/?]|$)",
+                    r"/wp-(?:admin|login|json)",
+                    # Services that sit on a subdomain and hold no information.
+                    r"^https?://(?:pay|payment|login|sso|auth|mail|webmail|erp|lms|moodle)\.",
+                    # Calendars link to the next month for ever.
+                    r"[?&](?:ical|tribe-bar-date|eventDate|replytocom)=",
+                ],
+                "assets": {"max_documents": 100},
+                # Some sites put every notice they ever published on one page.
+                "fetch": {"delay_seconds": 1.5, "max_bytes": 15_000_000},
+            }
+        )
 
     @classmethod
     def from_dict(cls, payload: dict) -> "CrawlConfig":
@@ -98,6 +169,11 @@ class CrawlConfig:
             if key in asset_fields
         }
 
+        # Unlike the sections above, an unknown key here is an error: a misspelt
+        # selector would otherwise look like a site that does not work.
+        render = RenderPolicy(**(payload.get("render") or {}))
+        sitemap_policy = SitemapPolicy(**(payload.get("sitemap") or {}))
+
         return cls(
             site=str(payload["site"]),
             seeds=list(payload.get("seeds", [])),
@@ -106,8 +182,9 @@ class CrawlConfig:
             exclude_patterns=list(payload.get("exclude_patterns", [])),
             max_depth=int(payload.get("max_depth", 3)),
             max_pages=int(payload.get("max_pages", 200)),
-            fetch=FetchPolicy(**fetch_config),
+            fetch=FetchPolicy(**fetch_config, render=render),
             assets=AssetPolicy(**asset_config),
+            sitemap=sitemap_policy,
         )
 
 
@@ -199,6 +276,8 @@ def _config_to_dict(config: CrawlConfig) -> dict:
             "download_documents": config.assets.download_documents,
             "max_documents": config.assets.max_documents,
         },
+        "render": asdict(config.fetch.render),
+        "sitemap": asdict(config.sitemap),
     }
 
 
@@ -646,6 +725,26 @@ def _load_previous_page_hashes(
     return {}
 
 
+def _page_address(canonical_tag: str, page_url: str, rules: ScopeRules) -> str:
+    """Which address identifies a page: its canonical tag, unless that is a mistake.
+
+    Many sites put one fixed canonical tag in a shared template, naming the home
+    page or a development host. Believing it would make every page a duplicate of
+    the first.
+    """
+
+    if not canonical_tag or urlsplit(page_url).fragment:
+        return page_url
+
+    if rules.out_of_scope_reason(canonical_tag, 0) is not None:
+        return page_url
+
+    names_home = urlsplit(canonical_tag).path in {"", "/"} and not urlsplit(canonical_tag).query
+    is_home = urlsplit(page_url).path in {"", "/", "/index.html", "/index.php", "/home"}
+
+    return page_url if names_home and not is_home else canonical_tag
+
+
 async def crawl_async(
     config: CrawlConfig,
     out_root: str | Path = "data",
@@ -740,6 +839,7 @@ async def crawl_async(
 
     written_canonical_urls: set[str] = set()
 
+    sitemap_found = 0
     pages_fetched = 0
     pages_written = 0
     pages_skipped = 0
@@ -763,11 +863,45 @@ async def crawl_async(
             config.fetch
         ) as fetcher:
 
-            while (
-                frontier
-                and pages_fetched
-                < config.max_pages
-            ):
+            # Sitemap pages wait until followed links run out. A sitemap is often
+            # thousands of news posts, which would use up the page budget before
+            # the pages the site's own menu points to.
+            sitemap_urls: list[str] = []
+
+            if config.sitemap.enabled:
+                # include_patterns describe pages, so only the domain applies to
+                # the sitemap files themselves.
+                own_domains = ScopeRules(allowed_domains=config.allowed_domains)
+
+                try:
+                    sitemap_urls = await sitemap.collect(
+                        fetcher,
+                        config.seeds,
+                        lambda url: own_domains.in_scope(url, 0),
+                        max_files=config.sitemap.max_files,
+                        max_urls=config.sitemap.max_urls,
+                    )
+
+                except Exception as exc:
+                    errors.append({"stage": "sitemap", "error": repr(exc)})
+                    log.exception("Failed to read the sitemap")
+
+            sitemap_found = len(sitemap_urls)
+
+            def use_sitemap() -> None:
+                """Queue the sitemap's pages. Linked files keep their own route."""
+                while sitemap_urls:
+                    url = sitemap_urls.pop(0)
+                    if not is_document_url(url):
+                        frontier.add(url, 1, parent_url="sitemap")
+
+            while pages_fetched < config.max_pages:
+                if not frontier:
+                    use_sitemap()
+
+                if not frontier:
+                    break
+
                 remaining = (
                     config.max_pages
                     - pages_fetched
@@ -852,9 +986,25 @@ async def crawl_async(
 
                         skipped_pages.append(result)
 
+                        frontier.add_links(batch_url, result.links, depth)
+
                         continue
 
                     raw_page = result
+
+                    if raw_page.url != batch_url:
+                        # Redirected. The content belongs to the final address,
+                        # which may be one this crawl must not capture.
+                        scope_reason = rules.out_of_scope_reason(raw_page.url, depth)
+
+                        if scope_reason is not None:
+                            pages_skipped += 1
+                            skip_page(
+                                batch_url, depth, scope_reason, f"redirected to {raw_page.url}"
+                            )
+                            continue
+
+                        frontier.mark_seen(raw_page.url)
 
                     pages_fetched += 1
 
@@ -890,9 +1040,10 @@ async def crawl_async(
 
                         continue
 
-                    canonical_source = (
-                        discovered.canonical_url
-                        or raw_page.url
+                    canonical_source = _page_address(
+                        discovered.canonical_url,
+                        raw_page.url,
+                        rules,
                     )
 
                     try:
@@ -1113,6 +1264,14 @@ async def crawl_async(
                                     "crawl4ai",
                                 )
                             ),
+                            # Why the browser was used, and anything on the page
+                            # it could not load. Empty for plain HTTP.
+                            "browser_reason": raw_page.headers.get(
+                                "X-Cortex-Browser-Reason", ""
+                            ),
+                            "render_notes": raw_page.headers.get(
+                                "X-Cortex-Render-Notes", ""
+                            ),
 
                             # Kept for compatibility with the first
                             # change-detection implementation.
@@ -1289,6 +1448,9 @@ async def crawl_async(
                                 outcome.content_path,
                             )
 
+            # Whatever the budget left no room for is recorded as skipped below.
+            use_sitemap()
+
     except Exception as exc:
         errors.append(
             {
@@ -1388,6 +1550,10 @@ async def crawl_async(
         ),
     )
 
+    pages_by_fetcher = dict(
+        Counter(page.meta["fetcher"] for page in pages if "browser_reason" in page.meta)
+    )
+
     manifest_path = (
         run_dir
         / "manifest.json"
@@ -1419,6 +1585,8 @@ async def crawl_async(
                 "assets_saved": (
                     manifest.assets_saved
                 ),
+                "pages_by_fetcher": pages_by_fetcher,
+                "sitemap_urls_found": sitemap_found,
                 "documents_parsed": (
                     manifest.documents_parsed
                 ),

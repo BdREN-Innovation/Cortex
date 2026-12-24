@@ -1,6 +1,9 @@
 # Copy to configs/crawl.<site>.yaml and edit. Run:
 #   uv run engine crawl --config configs/crawl.<site>.yaml
 #
+# No config is needed to try a site:
+#   uv run engine crawl --url https://www.example.ac.bd/
+#
 # One config per site. Four of these is a four-site crawler; four *scripts*
 # would be four things to debug, so keep the differences in here.
 
@@ -43,3 +46,24 @@ fetch:
   max_bytes: 5000000                # HTML cap
   max_asset_bytes: 20000000         # binaries need more headroom than a page
   obey_robots: true                 # only ever false for a site you own
+
+# JavaScript sites. The defaults suit most sites, so start without this section
+# and add a line only for something the crawl got wrong. A misspelt key is an
+# error.
+render:
+  mode: auto                        # auto: plain HTTP, and Chromium where a page
+                                    # needs it. always | never to force one.
+  settle_seconds: 8                 # longest wait for a page to stop changing
+  # wait_for: "table.results tr"    # appears once the content has loaded
+  # load_more: ["#show-all"]        # buttons that add items. "Load more",
+                                    # "Show more", "আরও দেখুন" need no setting.
+  # next_page: "button.next"        # a button that replaces a list in place...
+  # next_page_container: "#results" # ...and the list it replaces (set both)
+  max_clicks: 10                    # per page, for each of the above and tabs
+  # not_found_markers: ["No such department"]  # this site's "page not found"
+
+# /sitemap.xml and the sitemaps robots.txt names. Used after followed links run
+# out, so a long list of old news cannot use up max_pages first.
+sitemap:
+  enabled: true
+  max_urls: 5000

@@ -58,13 +58,15 @@ def _setup_logging(verbose: bool) -> None:
 def cmd_crawl(args: argparse.Namespace) -> int:
     from engine.crawler.pipeline import CrawlConfig, crawl
 
-    payload = _load_yaml(args.config)
+    if args.url:
+        config = CrawlConfig.from_url(args.url)
+    else:
+        config = CrawlConfig.from_dict(_load_yaml(args.config))
     if args.site:
-        payload["site"] = args.site
+        config.site = args.site
     if args.max_pages:
-        payload["max_pages"] = args.max_pages
+        config.max_pages = args.max_pages
 
-    config = CrawlConfig.from_dict(payload)
     out_dir = crawl(config, out_root=args.data_root)
     print(f"\npages    -> {out_dir / 'pages.jsonl'}")
     print(f"manifest -> {out_dir / 'manifest.json'}")
@@ -185,7 +187,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     crawl = sub.add_parser("crawl", help="capture a site: raw bytes + pages.jsonl")
-    crawl.add_argument("--config", required=True, help="configs/crawl.yaml")
+    source = crawl.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", help="configs/crawl.<site>.yaml")
+    source.add_argument("--url", help="crawl a site with default settings, no config needed")
     crawl.add_argument("--site", help="override the site name in the config")
     crawl.add_argument("--max-pages", type=int, help="override the page budget")
     crawl.set_defaults(func=cmd_crawl)
