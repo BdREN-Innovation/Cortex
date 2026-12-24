@@ -74,6 +74,58 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── scheduled crawls ───────────────────────────────────────────────────────
+def cmd_watch(args: argparse.Namespace) -> int:
+    from engine.scheduler import Busy, watch
+
+    if not args.verbose:
+        logging.getLogger("engine").setLevel(logging.INFO)
+    try:
+        watch(args.sites, args.data_root, parallel=args.parallel, once=args.once)
+    except Busy:
+        print("engine watch is already running for this data folder", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_refresh(args: argparse.Namespace) -> int:
+    from engine.scheduler import Busy, Store, load_sites, run
+
+    sites = load_sites(args.sites)
+    if args.site not in sites:
+        print(f"no site {args.site!r} in {args.sites}; it has {', '.join(sites)}", file=sys.stderr)
+        return 1
+
+    site = sites[args.site]
+    kind = args.kind
+    if kind is None:
+        crawled = Store(args.data_root).get(site.name, "full").succeeded
+        kind = "quick" if site.quick_pages and crawled else "full"
+
+    try:
+        job = run(site, kind, args.data_root)
+    except Busy:
+        print(f"{site.name} is being crawled right now", file=sys.stderr)
+        return 1
+
+    if job.error:
+        print(f"\n{site.name}: {kind} crawl failed: {job.error}", file=sys.stderr)
+        return 1
+    print(f"\n{site.name}: {kind} crawl done: {job.summary}")
+    if job.warning:
+        print(f"WARNING {job.warning}")
+    print(f"run -> {Path(args.data_root) / 'sites' / site.name / job.run_id}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from engine.scheduler import load_sites, status
+
+    report, healthy = status(load_sites(args.sites), args.data_root)
+    print(report)
+    return 0 if healthy else 1
+
+
 # ── history ────────────────────────────────────────────────────────────────
 def cmd_history(args: argparse.Namespace) -> int:
     from engine.crawler import versions
@@ -213,6 +265,22 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument("--site", help="override the site name in the config")
     crawl.add_argument("--max-pages", type=int, help="override the page budget")
     crawl.set_defaults(func=cmd_crawl)
+
+    watch = sub.add_parser("watch", help="keep every listed site up to date, until stopped")
+    watch.add_argument("--parallel", type=int, default=2, help="sites to crawl at once")
+    watch.add_argument("--once", action="store_true", help="run what is due now, then exit")
+    watch.set_defaults(func=cmd_watch)
+
+    refresh = sub.add_parser("refresh", help="update one listed site right now")
+    refresh.add_argument("site")
+    refresh.add_argument("--kind", choices=["quick", "full"], help="default: quick if possible")
+    refresh.set_defaults(func=cmd_refresh)
+
+    status = sub.add_parser("status", help="scheduled crawls: last, next and failing")
+    status.set_defaults(func=cmd_status)
+
+    for command in (watch, refresh, status):
+        command.add_argument("--sites", default="configs/sites.yaml", help="the site list")
 
     history = sub.add_parser("history", help="every captured version of one page or file")
     history.add_argument("url")

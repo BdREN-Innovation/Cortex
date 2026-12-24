@@ -127,6 +127,30 @@ uv run engine history https://cuet.ac.bd/notices/noc
 Do not delete a run to save space without checking that nothing cites it: it may
 hold the only copy of an old version.
 
+### Keeping sites up to date
+
+`configs/sites.yaml` lists the sites, the pages on each that change often, and how
+often to check. A **quick** crawl visits only those pages and any link on them that
+no earlier crawl has seen; a **full** crawl visits everything.
+
+```bash
+uv run engine watch              # the worker: runs what is due, until stopped
+uv run engine status             # last success, next run, failures (exit code 1)
+uv run engine refresh cuet       # update one site now
+```
+
+* The worker must stay running, on a machine that stays on. Run it under
+  something that restarts it (systemd, Docker), from the `engine/` folder. After
+  a restart it carries on from `data/schedule/jobs.db`. The first full crawl of a
+  site has to finish before its quick checks start.
+* A failed crawl is tried again after 15 minutes, then 30, 60 and so on. Nothing
+  already saved is touched. Each crawl's output is in `data/schedule/<site>-<kind>.log`.
+* For alerts, run `engine status` from whatever monitors the server.
+* A quick run's folder holds only what it visited, **not the whole site**. Do not
+  index it as if it were.
+* Unchanged pages and files are hard links to the earlier copy, so they take no
+  extra space. Copying `data/` elsewhere needs `rsync -H` to keep it that way.
+
 ### The decisions are yours
 
 Nothing is preinstalled beyond what the scaffold itself uses. **No library is

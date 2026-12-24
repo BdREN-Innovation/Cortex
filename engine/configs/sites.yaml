@@ -1,0 +1,56 @@
+# The sites `engine watch` keeps up to date. Edits take effect without a restart.
+#
+#   uv run engine watch              start the worker
+#   uv run engine status             what ran, what is next, what is failing
+#   uv run engine refresh cuet       update one site right now
+#
+# quick: visits only quick_pages and links on them not seen before.
+# full:  crawls the whole site.
+#
+# url uses the default crawl settings; config names a crawl.<site>.yaml instead.
+#
+# Only bdren.net.bd is our own network. Keep other sites at 6h or slower, and
+# switch one on only when it is agreed that we may crawl it regularly.
+
+sites:
+  - config: crawl.bdren.yaml
+    quick_pages:
+      - https://www.bdren.net.bd/notices
+      - https://www.bdren.net.bd/news
+      - https://www.bdren.net.bd/events
+    quick_every: 2h
+    full_every: 7d
+
+  - url: https://cuet.ac.bd/
+    quick_pages:
+      - https://cuet.ac.bd/
+      - https://cuet.ac.bd/notices/all-notice
+      - https://cuet.ac.bd/news
+      - https://cuet.ac.bd/events
+    quick_every: 6h
+    full_every: 7d
+
+  - config: crawl.uiu.yaml
+    enabled: false
+    quick_pages:
+      - https://www.uiu.ac.bd/notice/
+      - https://www.uiu.ac.bd/news/
+      - https://www.uiu.ac.bd/event/
+
+  - config: crawl.bubt.yaml
+    enabled: false
+    quick_pages:
+      - https://www.bubt.edu.bd/notice
+      - https://www.bubt.edu.bd/events
+
+  - config: crawl.green.yaml
+    enabled: false
+    quick_pages:
+      - https://green.edu.bd/notice
+      - https://green.edu.bd/news
+
+  - config: crawl.daffodil.yaml
+    enabled: false
+    quick_pages:
+      - https://daffodilvarsity.edu.bd/
+      - https://daffodilvarsity.edu.bd/events

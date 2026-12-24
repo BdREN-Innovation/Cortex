@@ -11,13 +11,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from engine.crawler import skips
 from engine.crawler.frontier import canonicalize
 from engine.crawler.page_checks import visible_text
 
@@ -179,6 +181,84 @@ def history(site_dir: Path, url: str) -> list[Version]:
                 versions.append(version)
 
     return versions
+
+
+# Left out for a reason that may be gone next time.
+_WORTH_RETRYING = {skips.FETCH_FAILED, skips.HTTP_5XX, skips.CRAWL_STOPPED, skips.WRITE_FAILED}
+# In a quick check, also what its small budget had no room for. In a full crawl
+# that is most of a large site, which a quick check must not take on.
+_WORTH_RETRYING_QUICK = _WORTH_RETRYING | {skips.MAX_PAGES, skips.MAX_DOCUMENTS}
+
+
+def known_addresses(site_dir: Path, exclude_run_id: str = "") -> set[str]:
+    """Every address earlier runs captured or saw a link to.
+
+    A link that is not in here appeared since the last crawl. Addresses that
+    failed for a passing reason are left out, so they are tried again.
+    """
+
+    known: set[str] = set()
+
+    for run_dir in _runs(site_dir):
+        if run_dir.name == exclude_run_id:
+            continue
+
+        for url, record in _captures(run_dir):
+            known.add(url)
+            base = str(record.get("url") or url)
+            for link in [*(record.get("links") or []), *(record.get("document_links") or [])]:
+                try:
+                    known.add(canonicalize(urljoin(base, link)))
+                except ValueError:
+                    continue
+
+        try:
+            manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        retry = _WORTH_RETRYING_QUICK if manifest.get("kind") == "quick" else _WORTH_RETRYING
+
+        for name in ("skipped_pages.jsonl", "failed_documents.jsonl"):
+            path = run_dir / name
+            if not path.is_file():
+                continue
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    skip = json.loads(line)
+                    if skip["reason"] in retry:
+                        known.discard(canonicalize(skip["url"]))
+                except (ValueError, KeyError, TypeError):
+                    continue
+
+    return known
+
+
+def save(path: Path, content: bytes, unchanged_copy: Path | None) -> bytes:
+    """Save a capture, sharing the disk space of an earlier copy that says the same.
+
+    Returns the bytes now at `path`. A hard link is a full file of its own as far
+    as any reader is concerned, and outlives the run it was linked from.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    if unchanged_copy is not None:
+        try:
+            os.link(unchanged_copy, path)
+            return path.read_bytes()
+        except OSError:
+            pass  # Another disk, or a file system without links.
+
+    path.write_bytes(content)
+    return content
+
+
+def copy_of(site_dir: Path, version: Version | None, print_: str) -> Path | None:
+    """The saved copy of this very content, if there is one."""
+
+    if version is None or version.fingerprint != print_:
+        return None
+    return site_dir / version.last_run_id / version.content_path
 
 
 def stamp(meta: dict, print_: str, previous: Version | None, run_id: str, fetched_at: str) -> str:

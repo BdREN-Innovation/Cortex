@@ -27,7 +27,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import yaml
 
@@ -353,6 +353,7 @@ async def _download_document(
     parent: CrawledPage,
     ordinal: int,
     docs_dir: Path,
+    previous: versions.Version | None = None,
 ) -> CrawledPage | Skip:
     """Download one linked file into docs/ and describe it as a CrawledPage.
 
@@ -370,9 +371,14 @@ async def _download_document(
     filename = _document_filename(document_url, ordinal)
     document_path = docs_dir / subfolder / filename
 
+    digest = hashlib.sha256(asset.content).hexdigest()
+
     try:
-        document_path.parent.mkdir(parents=True, exist_ok=True)
-        document_path.write_bytes(asset.content)
+        versions.save(
+            document_path,
+            asset.content,
+            versions.copy_of(docs_dir.parent.parent, previous, digest),
+        )
 
     except OSError as exc:
         log.exception("Failed to save document %s", document_url)
@@ -398,23 +404,12 @@ async def _download_document(
         meta={
             "source": "document",
             "bytes": len(asset.content),
-            "content_sha256": hashlib.sha256(asset.content).hexdigest(),
+            "content_sha256": digest,
             "elapsed_ms": asset.elapsed_ms,
             "fetcher": "httpx",
             "final_url": asset.url,
         },
     )
-
-
-def _sha256(value: str) -> str:
-    """Return SHA-256 for a UTF-8 string."""
-
-    return hashlib.sha256(
-        value.encode(
-            "utf-8",
-            errors="replace",
-        )
-    ).hexdigest()
 
 
 def _page_address(canonical_tag: str, page_url: str, rules: ScopeRules) -> str:
@@ -441,8 +436,13 @@ async def crawl_async(
     config: CrawlConfig,
     out_root: str | Path = "data",
     run_id: str | None = None,
+    quick: bool = False,
 ) -> Path:
-    """Capture one site asynchronously and write its crawl artifacts."""
+    """Capture one site asynchronously and write its crawl artifacts.
+
+    With `quick`, only the seeds are visited, plus links on them that no earlier
+    crawl has seen.
+    """
 
     if not config.seeds:
         raise ValueError(
@@ -487,6 +487,7 @@ async def crawl_async(
     )
 
     previous_versions = versions.latest(run_dir.parent, exclude_run_id=run_id)
+    known = versions.known_addresses(run_dir.parent, exclude_run_id=run_id) if quick else set()
 
     started_at = _utcnow()
 
@@ -501,6 +502,18 @@ async def crawl_async(
         config.seeds,
         rules,
     )
+
+    def is_known(base_url: str, link: str) -> bool:
+        """True for a link a quick check has no reason to follow."""
+        try:
+            return canonicalize(urljoin(base_url, link)) in known
+        except ValueError:
+            return False
+
+    def follow(base_url: str, links: list[str], depth: int) -> None:
+        frontier.add_links(
+            base_url, [link for link in links if not is_known(base_url, link)], depth
+        )
 
     def skip_page(
         url: str,
@@ -673,7 +686,7 @@ async def crawl_async(
 
                         skipped_pages.append(result)
 
-                        frontier.add_links(batch_url, result.links, depth)
+                        follow(batch_url, result.links, depth)
 
                         continue
 
@@ -790,7 +803,7 @@ async def crawl_async(
                         )
 
                         try:
-                            frontier.add_links(
+                            follow(
                                 raw_page.url,
                                 discovered.links,
                                 depth,
@@ -815,9 +828,8 @@ async def crawl_async(
 
                         continue
 
-                    raw_hash = _sha256(
-                        raw_page.html
-                    )
+                    page_print = versions.fingerprint(raw_page.html)
+                    previous_version = previous_versions.get(canonical_url)
 
                     page_id = make_doc_id(
                         canonical_url
@@ -846,10 +858,12 @@ async def crawl_async(
                     )
 
                     try:
-                        # Raw bytes/content remain untouched for downstream.
-                        html_path.write_text(
-                            raw_page.html,
-                            encoding="utf-8",
+                        # Raw bytes/content remain untouched for downstream. A page
+                        # that says the same as before keeps the earlier copy.
+                        saved = versions.save(
+                            html_path,
+                            raw_page.html.encode("utf-8", errors="replace"),
+                            versions.copy_of(run_dir.parent, previous_version, page_print),
                         )
 
                     except OSError as exc:
@@ -939,14 +953,14 @@ async def crawl_async(
                                 "X-Cortex-Render-Notes", ""
                             ),
 
-                            "content_sha256": raw_hash,
+                            "content_sha256": hashlib.sha256(saved).hexdigest(),
                         },
                     )
 
                     change_status = versions.stamp(
                         page_record.meta,
-                        versions.fingerprint(raw_page.html),
-                        previous_versions.get(canonical_url),
+                        page_print,
+                        previous_version,
                         run_id,
                         page_record.fetched_at,
                     )
@@ -977,7 +991,7 @@ async def crawl_async(
                     )
 
                     try:
-                        frontier.add_links(
+                        follow(
                             raw_page.url,
                             discovered.links,
                             depth,
@@ -1010,7 +1024,7 @@ async def crawl_async(
                             except ValueError:
                                 document_key = document_url
 
-                            if document_key in documents_seen:
+                            if document_key in documents_seen or document_key in known:
                                 continue
 
                             documents_seen.add(document_key)
@@ -1050,6 +1064,7 @@ async def crawl_async(
                                         page_record,
                                         documents_saved + 1,
                                         docs_dir,
+                                        previous_versions.get(document_key),
                                     )
 
                                 except Exception as exc:
@@ -1252,6 +1267,7 @@ async def crawl_async(
                 "assets_saved": (
                     manifest.assets_saved
                 ),
+                "kind": "quick" if quick else "full",
                 "changes": {
                     "pages": {
                         "new": pages_new,
@@ -1305,6 +1321,7 @@ def crawl(
     config: CrawlConfig,
     out_root: str | Path = "data",
     run_id: str | None = None,
+    quick: bool = False,
 ) -> Path:
     """Synchronous CLI-compatible wrapper around the async crawler."""
 
@@ -1313,6 +1330,7 @@ def crawl(
             config=config,
             out_root=out_root,
             run_id=run_id,
+            quick=quick,
         )
     )
 
