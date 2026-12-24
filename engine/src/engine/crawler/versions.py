@@ -13,7 +13,8 @@ import json
 import logging
 import os
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -63,6 +64,17 @@ class Version:
     last_seen: str
     last_run_id: str
     content_path: str
+    # The pages.jsonl row of the most recent capture.
+    record: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def url(self) -> str:
+        """The address it was fetched from, which a page may call something else."""
+        return str(self.record.get("url") or "")
+
+    @property
+    def is_file(self) -> bool:
+        return self.content_path.startswith("docs/")
 
 
 def _runs(site_dir: Path) -> list[Path]:
@@ -81,11 +93,20 @@ def _runs(site_dir: Path) -> list[Path]:
     return sorted((p for p in site_dir.iterdir() if (p / "pages.jsonl").is_file()), key=started)
 
 
+def all_captures(site_dir: Path) -> Iterator[tuple[Path, str, dict]]:
+    """Every record of every run: run folder, canonical address, record. Oldest run first."""
+
+    for run_dir in _runs(site_dir):
+        for url, record in _captures(run_dir):
+            yield run_dir, url, record
+
+
 def _captures(run_dir: Path) -> Iterator[tuple[str, dict]]:
     """Each record of a run with its canonical address."""
 
     try:
-        lines = (run_dir / "pages.jsonl").read_text(encoding="utf-8").splitlines()
+        # Not splitlines(): that also splits at characters found inside titles.
+        lines = (run_dir / "pages.jsonl").read_text(encoding="utf-8").split("\n")
     except OSError as exc:
         log.warning("Could not read %s: %s", run_dir, exc)
         return
@@ -130,7 +151,7 @@ def _follow(version: Version | None, run_dir: Path, record: dict) -> Version | N
 
     if version is not None and version.fingerprint == print_:
         version.last_seen, version.last_run_id = fetched_at, run_dir.name
-        version.content_path = path
+        version.content_path, version.record = path, record
         return version
 
     # Prefer what the run wrote down: it stays right after old runs are deleted.
@@ -143,6 +164,7 @@ def _follow(version: Version | None, run_dir: Path, record: dict) -> Version | N
         last_seen=fetched_at,
         last_run_id=run_dir.name,
         content_path=path,
+        record=record,
     )
 
 
@@ -183,6 +205,143 @@ def history(site_dir: Path, url: str) -> list[Version]:
     return versions
 
 
+# A page is taken for removed only when two checks this far apart both say so.
+# Sites answer "not found" for pages that exist while they are being worked on.
+REMOVAL_GAP = timedelta(hours=1)
+
+
+def _says_gone(skip: dict) -> bool:
+    """True if the site itself said there is nothing at this address any more.
+
+    A timeout, a server error or a refusal says nothing about the page.
+    """
+
+    if skip.get("reason") == skips.HTTP_4XX:
+        return skip.get("status") in (404, 410)
+    return skip.get("reason") in (skips.SOFT_404, skips.MOVED)
+
+
+# Left out without asking the site for it.
+_NEVER_ASKED = {
+    skips.MAX_PAGES, skips.MAX_DOCUMENTS, skips.MAX_DEPTH, skips.OFF_SCOPE, skips.CRAWL_STOPPED,
+}
+
+
+def removals(site_dir: Path, exclude_run_id: str = "") -> tuple[set[str], set[str]]:
+    """Addresses captured before that the site no longer has: (suspected, removed).
+
+    Suspected after the first "not found", removed after a second one in a later
+    run. Capturing the page again clears it. A page that now calls itself
+    something else counts as gone from its old address.
+
+    A page may be fetched from one address and call itself by another. It is only
+    gone when both are: a site may drop the one and keep the other. An address
+    that has never once served a page says nothing, though, and is not waited for.
+    """
+
+    # Canonical address -> the address it was last fetched from.
+    source: dict[str, str] = {}
+    missing: dict[str, list[datetime]] = {}
+    served: set[str] = set()
+
+    for run_dir in _runs(site_dir):
+        if run_dir.name == exclude_run_id:
+            continue
+
+        # Address fetched -> what the page there called itself, in this run.
+        captured: dict[str, set[str]] = {}
+        for url, record in _captures(run_dir):
+            captured.setdefault(_fetched_from(url, record), set()).add(url)
+
+        if not captured:
+            # Nothing at all could be captured: the site was down, whatever it said.
+            continue
+
+        names = set().union(*captured.values())
+        served |= set(captured)
+        gone_from = set(captured)
+        unanswered = set()
+        for skip in _skipped(run_dir):
+            try:
+                address = canonicalize(str(skip.get("url") or ""))
+            except ValueError:
+                continue
+            if _says_gone(skip) or skip.get("reason") == skips.DUPLICATE:
+                gone_from.add(address)
+            elif skip.get("reason") not in _NEVER_ASKED:
+                unanswered.add(address)
+
+        checked_at = _started(run_dir)
+        for url, address in source.items():
+            own_gone = url in gone_from or (url in unanswered and url not in served)
+            if address in gone_from and own_gone and url not in names and checked_at:
+                missing.setdefault(url, []).append(checked_at)
+
+        for address, urls in captured.items():
+            for url in urls:
+                source[url] = address
+                missing.pop(url, None)
+
+    removed = {
+        url
+        for url, at in missing.items()
+        if len(at) > 1 and max(at) - min(at) >= REMOVAL_GAP
+    }
+    return set(missing) - removed, removed
+
+
+def last_checked(site_dir: Path, exclude_run_id: str = "") -> dict[str, str]:
+    """When each address was last asked for, whatever the answer."""
+
+    checked: dict[str, str] = {}
+
+    for run_dir in _runs(site_dir):
+        started = _started(run_dir)
+        if run_dir.name == exclude_run_id or started is None:
+            continue
+        for url, record in _captures(run_dir):
+            checked[_fetched_from(url, record)] = started.isoformat()
+        for skip in _skipped(run_dir):
+            if skip.get("reason") not in _NEVER_ASKED:
+                try:
+                    checked[canonicalize(str(skip.get("url") or ""))] = started.isoformat()
+                except ValueError:
+                    continue
+
+    return checked
+
+
+def _fetched_from(url: str, record: dict) -> str:
+    try:
+        return canonicalize(str(record.get("url") or url))
+    except ValueError:
+        return url
+
+
+def _started(run_dir: Path) -> datetime | None:
+    try:
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        return datetime.fromisoformat(manifest["started_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _skipped(run_dir: Path) -> Iterator[dict]:
+    """Everything a run left out, pages and files."""
+
+    for name in ("skipped_pages.jsonl", "failed_documents.jsonl"):
+        path = run_dir / name
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").split("\n"):
+            try:
+                skip = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(skip, dict):
+                yield skip
+
+
 # Left out for a reason that may be gone next time.
 _WORTH_RETRYING = {skips.FETCH_FAILED, skips.HTTP_5XX, skips.CRAWL_STOPPED, skips.WRITE_FAILED}
 # In a quick check, also what its small budget had no room for. In a full crawl
@@ -218,17 +377,12 @@ def known_addresses(site_dir: Path, exclude_run_id: str = "") -> set[str]:
             manifest = {}
         retry = _WORTH_RETRYING_QUICK if manifest.get("kind") == "quick" else _WORTH_RETRYING
 
-        for name in ("skipped_pages.jsonl", "failed_documents.jsonl"):
-            path = run_dir / name
-            if not path.is_file():
+        for skip in _skipped(run_dir):
+            try:
+                if skip["reason"] in retry:
+                    known.discard(canonicalize(skip["url"]))
+            except (ValueError, KeyError, TypeError):
                 continue
-            for line in path.read_text(encoding="utf-8").splitlines():
-                try:
-                    skip = json.loads(line)
-                    if skip["reason"] in retry:
-                        known.discard(canonicalize(skip["url"]))
-                except (ValueError, KeyError, TypeError):
-                    continue
 
     return known
 

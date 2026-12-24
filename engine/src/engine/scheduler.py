@@ -1,11 +1,12 @@
 """Keep every university's captured data fresh without anyone starting a crawl.
 
-`configs/sites.yaml` lists the sites. Each gets two kinds of crawl:
+`configs/sites.yaml` lists the sites. Each gets these kinds of job:
 
-    quick   the pages that change often, and new links on them. Every few hours.
-    full    the whole site. Every week or so.
+    quick   crawl the pages that change often, and new links on them. Every few hours.
+    full    crawl the whole site. Every week or so.
+    index   bring the search index in line. After every crawl that worked.
 
-`engine watch` is the worker that starts them when due. Each crawl runs as its
+`engine watch` is the worker that starts them when due. Each job runs as its
 own process, so one that hangs or crashes takes nothing else down.
 """
 
@@ -32,13 +33,15 @@ from engine.crawler.pipeline import CrawlConfig, SitemapPolicy, crawl, load_conf
 
 log = logging.getLogger(__name__)
 
-KINDS = ("quick", "full")
+KINDS = ("quick", "full", "index")
 _UNITS = {"m": 60, "h": 3600, "d": 86400}
 # Politeness: nobody's notice board needs checking more often than this.
 MIN_INTERVAL = 15 * 60
 QUICK_MAX_PAGES = 50
 # A crawl still running after this long is stuck.
-TIME_LIMIT = {"quick": 3600, "full": 24 * 3600}
+TIME_LIMIT = {"quick": 3600, "full": 24 * 3600, "index": 12 * 3600}
+# Longest wait before a failed index update is tried again.
+INDEX_RETRY = 6 * 3600
 # After a failure: 15 minutes, then 30, 60... up to the normal interval.
 FIRST_RETRY = 15 * 60
 
@@ -64,13 +67,17 @@ class Site:
     quick_every: int = 6 * 3600
     full_every: int = 7 * 86400
     enabled: bool = True
+    # Content of configs/index.<site>.yaml and extract.<site>.yaml. Without the
+    # first, the site is crawled but not indexed.
+    index: dict = field(default_factory=dict)
+    extract: dict = field(default_factory=dict)
 
     @property
     def name(self) -> str:
         return self.config.site
 
     def every(self, kind: str) -> int:
-        return self.quick_every if kind == "quick" else self.full_every
+        return {"quick": self.quick_every, "full": self.full_every, "index": INDEX_RETRY}[kind]
 
     def crawl_config(self, kind: str) -> CrawlConfig:
         if kind == "full":
@@ -84,7 +91,13 @@ class Site:
         )
 
 
-_SITE_KEYS = {"url", "config", "quick_pages", "quick_every", "full_every", "enabled"}
+_SITE_KEYS = {
+    "url", "config", "quick_pages", "quick_every", "full_every", "enabled", "index", "extract",
+}
+
+
+def _load_settings(folder: Path, name: str | None) -> dict:
+    return yaml.safe_load((folder / name).read_text(encoding="utf-8")) or {} if name else {}
 
 
 def load_sites(path: str | Path) -> dict[str, Site]:
@@ -113,12 +126,19 @@ def load_sites(path: str | Path) -> dict[str, Site]:
             quick_every=seconds(entry.get("quick_every", "6h")),
             full_every=seconds(entry.get("full_every", "7d")),
             enabled=bool(entry.get("enabled", True)),
+            index=_load_settings(path.parent, entry.get("index")),
+            extract=_load_settings(path.parent, entry.get("extract")),
         )
 
         if not config.seeds:
             raise ValueError(f"{label}: its config has no seeds")
         if min(site.quick_every, site.full_every) < MIN_INTERVAL:
             raise ValueError(f"{label}: checking more often than every 15m is not allowed")
+        if entry.get("index") and site.index.get("site") != site.name:
+            raise ValueError(
+                f"{label}: {entry['index']} is for site {site.index.get('site')!r}, "
+                f"not {site.name!r}"
+            )
         if site.name in sites:
             raise ValueError(f"{label}: there is already a site called {site.name}")
 
@@ -212,9 +232,18 @@ class Store:
 
 # ── when to run ────────────────────────────────────────────────────────────
 def due_at(site: Site, kind: str, store: Store) -> float | None:
-    """When this kind of crawl should next start, or None if it should not."""
+    """When this kind of job should next start, or None if there is nothing to do."""
 
     full = store.get(site.name, "full")
+
+    if kind == "index":
+        crawled = max(full.succeeded, store.get(site.name, "quick").succeeded)
+        job = store.get(site.name, "index")
+        if not site.index or not crawled:
+            return None
+        if job.failures:
+            return job.started + min(INDEX_RETRY, FIRST_RETRY * 2 ** (job.failures - 1))
+        return crawled if crawled > job.succeeded else None
 
     if kind == "quick":
         # Without a full crawl to compare with, every link would look new.
@@ -232,9 +261,9 @@ def due_at(site: Site, kind: str, store: Store) -> float | None:
 
 
 def next_kind(site: Site, store: Store, now: float) -> str | None:
-    """The crawl to start now, a full one first."""
+    """The job to start now. What was crawled is indexed before more is crawled."""
 
-    for kind in ("full", "quick"):
+    for kind in ("index", "full", "quick"):
         due = due_at(site, kind, store)
         if due is not None and due <= now:
             return kind
@@ -267,48 +296,86 @@ def _judge(run_dir: Path, site: Site, kind: str, previous_pages: int) -> tuple[s
 
     wanted = {canonicalize(page) for page in site.quick_pages}
     missing = []
-    for line in (run_dir / "skipped_pages.jsonl").read_text(encoding="utf-8").splitlines():
+    for line in (run_dir / "skipped_pages.jsonl").read_text(encoding="utf-8").split("\n"):
+        if not line:
+            continue
         skip = json.loads(line)
         if skip["url"] in wanted and skip["reason"] != skips.DUPLICATE:
             missing.append(f"{skip['url']} ({skip['reason']})")
     return "", f"not captured: {', '.join(missing)}" if missing else "", manifest
 
 
-def run(site: Site, kind: str, data_root: str | Path) -> Job:
-    """Crawl one site now and record how it went. Raises Busy if it is being crawled."""
+def _crawl(site: Site, kind: str, data_root: str | Path, job: Job) -> None:
+    run_dir = crawl(site.crawl_config(kind), out_root=data_root, quick=kind == "quick")
+    job.error, job.warning, manifest = _judge(run_dir, site, kind, job.pages)
+    job.run_id = manifest["run_id"]
+    changes = manifest["changes"]
+    job.summary = ", ".join(
+        f"{changes[what][status]} {status} {what}"
+        for what in ("pages", "files")
+        for status in ("new", "changed")
+    )
+    if not job.error:
+        job.pages = manifest["pages_written"]
+
+
+def _index(
+    site: Site, data_root: str | Path, job: Job, rebuild: bool, allow_removals: bool
+) -> None:
+    # Imported here: a machine that only crawls needs none of it.
+    from engine.knowledge.documents import ExtractConfig
+    from engine.knowledge.updater import update_index
+
+    if not site.index:
+        raise ValueError(f"{site.name} has no `index:` in the site list")
+
+    config = site.config
+    rules = ScopeRules(config.allowed_domains, config.include_patterns, config.exclude_patterns)
+    update = update_index(
+        site.index,
+        ExtractConfig.from_dict(site.extract),
+        data_root,
+        # A section excluded from the crawl leaves the index too.
+        in_scope=lambda url: rules.in_scope(url, 0),
+        rebuild=rebuild,
+        allow_removals=allow_removals,
+    )
+    job.error, job.warning = "", update.warning
+    job.run_id, job.pages, job.summary = update.generation, update.documents, update.summary
+
+
+def run(
+    site: Site,
+    kind: str,
+    data_root: str | Path,
+    rebuild: bool = False,
+    allow_removals: bool = False,
+) -> Job:
+    """Do one job now and record how it went. Raises Busy if the site has one running."""
 
     store = Store(data_root)
 
     with store.lock(site.name):
         job = store.get(site.name, kind)
-        # Counted as failed until it is known to have worked, so that a crawl
-        # that takes the whole process down is not simply started again.
+        # Counted as failed until it is known to have worked, so that a job that
+        # takes the whole process down is not simply started again.
         job.started = time.time()
         job.failures += 1
         job.error, job.warning = "did not finish", ""
         store.put(site.name, kind, job)
 
         try:
-            run_dir = crawl(site.crawl_config(kind), out_root=data_root, quick=kind == "quick")
-            job.error, job.warning, manifest = _judge(run_dir, site, kind, job.pages)
+            if kind == "index":
+                _index(site, data_root, job, rebuild, allow_removals)
+            else:
+                _crawl(site, kind, data_root, job)
         except Exception as exc:
-            log.exception("Crawl of %s failed", site.name)
+            log.exception("%s: %s failed", site.name, kind)
             job.error = repr(exc)[:300]
-            manifest = None
-
-        if manifest is not None:
-            job.run_id = manifest["run_id"]
-            changes = manifest["changes"]
-            job.summary = ", ".join(
-                f"{changes[what][status]} {status} {what}"
-                for what in ("pages", "files")
-                for status in ("new", "changed")
-            )
 
         if not job.error:
             job.failures = 0
             job.succeeded = job.started
-            job.pages = manifest["pages_written"]
 
         store.put(site.name, kind, job)
         return job
@@ -330,7 +397,7 @@ def _start(site: str, kind: str, sites_file: Path, data_root: Path, folder: Path
     log_path = folder / f"{site}-{kind}.log"  # The latest crawl's only.
     with log_path.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
-    log.info("%s: %s crawl started, log in %s", site, kind, log_path)
+    log.info("%s: %s started, log in %s", site, kind, log_path)
     return _Running(process, kind, time.time())
 
 
@@ -403,9 +470,9 @@ def watch(
                         job.error = f"could not start, see {name}-{crawl_.kind}.log"
                         store.put(name, crawl_.kind, job)
                     if job.error:
-                        log.error("%s: %s crawl failed: %s", name, crawl_.kind, job.error)
+                        log.error("%s: %s failed: %s", name, crawl_.kind, job.error)
                     else:
-                        log.info("%s: %s crawl done: %s", name, crawl_.kind, job.summary)
+                        log.info("%s: %s done: %s", name, crawl_.kind, job.summary)
                     if job.warning:
                         log.warning("%s: %s", name, job.warning)
 
@@ -456,15 +523,16 @@ def status(sites: dict[str, Site], data_root: str | Path) -> tuple[str, bool]:
             lines.append(f"\n{site.name}: off")
             continue
 
-        lines.append(f"\n{site.name}{': crawling now' if store.busy(site.name) else ''}")
+        lines.append(f"\n{site.name}{': busy now' if store.busy(site.name) else ''}")
 
-        for kind in ("full", "quick"):
-            if kind == "quick" and not site.quick_pages:
+        for kind in ("full", "quick", "index"):
+            if (kind == "quick" and not site.quick_pages) or (kind == "index" and not site.index):
                 continue
             job, due = store.get(site.name, kind), due_at(site, kind, store)
-            next_ = "after the first full crawl" if due is None else (
-                "now" if due <= time.time() else _when(due)
-            )
+            if due is None:
+                next_ = "after the next crawl" if kind == "index" else "after the first full crawl"
+            else:
+                next_ = "now" if due <= time.time() else _when(due)
             lines.append(f"  {kind:<6} last success {_when(job.succeeded)}, next {next_}")
             if job.summary and not job.error:
                 lines.append(f"         {job.summary}")

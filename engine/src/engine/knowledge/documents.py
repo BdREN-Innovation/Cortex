@@ -223,7 +223,10 @@ def extract_documents(
     run_dir: str | Path,
     config: ExtractConfig | None = None,
     out_path: str | Path | None = None,
+    failures: list[str] | None = None,
 ) -> Path:
+    """Read every capture of a run. The URLs that could not be read are added to
+    `failures`; a page left out for having too little text is not one."""
     run_dir = Path(run_dir)
     config = config or ExtractConfig()
     out_path = Path(out_path) if out_path else run_dir / "documents.jsonl"
@@ -251,6 +254,8 @@ def extract_documents(
         except Exception:
             log.exception("failed to extract %s", page.url)
             n_errors += 1
+            if failures is not None:
+                failures.append(page.url)
             continue
 
         if doc is None:
@@ -261,6 +266,8 @@ def extract_documents(
         if problems:
             log.error("dropping invalid document %s: %s", page.url, "; ".join(problems))
             n_invalid += 1
+            if failures is not None:
+                failures.append(page.url)
             continue
 
         if _is_pdf(page):

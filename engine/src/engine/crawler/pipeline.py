@@ -36,6 +36,7 @@ from engine.crawler import sitemap, skips, versions
 from engine.crawler.discover import discover, is_document_url
 from engine.crawler.fetcher import FetchPolicy, Fetcher
 from engine.crawler.frontier import Frontier, ScopeRules, canonicalize
+from engine.crawler.page_checks import page_problem
 from engine.crawler.render import RenderPolicy
 from engine.crawler.skips import Skip
 
@@ -346,6 +347,40 @@ def _document_content_type(header: str, url: str) -> str:
     return media_type
 
 
+# One part in this many of a crawl's budget goes to addresses from earlier crawls.
+RECHECK_SHARE = 5
+# How many addresses already judged removed a crawl tries again, in case they are back.
+RECHECK_REMOVED = 50
+
+
+def _to_recheck(
+    previous: dict[str, versions.Version],
+    suspected: set[str],
+    removed: set[str],
+    checked: dict[str, str],
+    quick: bool,
+) -> tuple[list[tuple[str, versions.Version]], list[tuple[str, versions.Version]]]:
+    """Pages and files of earlier crawls to look at again: those a check has cast
+    doubt on, then the longest unchecked."""
+
+    due: tuple[list, list] = ([], [])
+    back: tuple[list, list] = ([], [])
+
+    for url, version in previous.items():
+        if not version.url or (quick and url not in suspected):
+            continue
+        (back if url in removed else due)[version.is_file].append((url, version))
+
+    def turn(item: tuple[str, versions.Version]) -> tuple[bool, str]:
+        url, version = item
+        return url not in suspected, checked.get(canonicalize(version.url), "")
+
+    return tuple(
+        sorted(due[kind], key=turn) + sorted(back[kind], key=turn)[:RECHECK_REMOVED]
+        for kind in (False, True)
+    )
+
+
 async def _download_document(
     fetcher: Fetcher,
     document_url: str,
@@ -366,6 +401,15 @@ async def _download_document(
 
     if isinstance(asset, Skip):
         return asset
+
+    if "html" in asset.content_type.lower() and asset.content.lstrip()[:1] == b"<":
+        problem, _detail = page_problem(asset.content.decode("utf-8", errors="replace"), 0)
+        return Skip(
+            url=document_url,
+            reason=skips.BLOCKED if problem == skips.BLOCKED else skips.SOFT_404,
+            status=asset.status,
+            detail="a web page came back instead of the file",
+        )
 
     subfolder = _document_subfolder(document_url)
     filename = _document_filename(document_url, ordinal)
@@ -489,6 +533,29 @@ async def crawl_async(
     previous_versions = versions.latest(run_dir.parent, exclude_run_id=run_id)
     known = versions.known_addresses(run_dir.parent, exclude_run_id=run_id) if quick else set()
 
+    # Captured earlier, and to be looked at again even if nothing links to them
+    # now. Without this, a page the site has removed would never be noticed.
+    suspected, removed = versions.removals(run_dir.parent, exclude_run_id=run_id)
+    # A link to a page that was gone is news again: the page may be back.
+    known -= removed | {
+        canonicalize(previous_versions[url].url)
+        for url in removed & previous_versions.keys()
+        if previous_versions[url].url
+    }
+    checked = versions.last_checked(run_dir.parent, exclude_run_id=run_id)
+    recheck_pages, recheck_files = _to_recheck(
+        previous_versions, suspected, removed, checked, quick
+    )
+    # Part of each budget is theirs. On a site with more links than budget they
+    # would otherwise never get a turn, and removed pages would stay for ever.
+    reserved_pages = min(len(recheck_pages), config.max_pages // RECHECK_SHARE)
+    reserved_files = min(len(recheck_files), config.assets.max_documents // RECHECK_SHARE)
+    # Address -> the pages it has stood for: itself, and any fetched from it.
+    captured_from: dict[str, set[str]] = {url: {url} for url in previous_versions}
+    for url, version in previous_versions.items():
+        if version.url:
+            captured_from.setdefault(canonicalize(version.url), set()).add(url)
+
     started_at = _utcnow()
 
     rules = ScopeRules(
@@ -595,12 +662,69 @@ async def crawl_async(
                     if not is_document_url(url):
                         frontier.add(url, 1, parent_url="sitemap")
 
+            # Linked files there was no room for: address, linking page, skip record.
+            turned_away: dict[str, tuple[str, CrawledPage, Skip]] = {}
+
+            async def keep_file(
+                document_url: str, document_key: str, parent: CrawledPage
+            ) -> None:
+                """Download one file and record what came of it."""
+                nonlocal documents_saved
+                earlier = previous_versions.get(document_key)
+
+                try:
+                    outcome = await _download_document(
+                        fetcher,
+                        document_url,
+                        document_key,
+                        parent,
+                        documents_saved + 1,
+                        docs_dir,
+                        earlier,
+                    )
+                except Exception as exc:
+                    log.exception("Failed to fetch document %s", document_url)
+                    outcome = Skip(
+                        url=document_url, reason=skips.FETCH_FAILED, detail=repr(exc)
+                    )
+
+                if isinstance(outcome, Skip):
+                    outcome.parent_url = parent.canonical_url
+                    outcome.depth = parent.depth + 1
+                    failed_documents.append(outcome)
+
+                    stage = {
+                        skips.FETCH_FAILED: "fetch_document",
+                        skips.WRITE_FAILED: "write_document",
+                    }.get(outcome.reason)
+                    if stage:
+                        errors.append(
+                            {"url": document_url, "stage": stage, "error": outcome.detail}
+                        )
+                    return
+
+                documents_saved += 1
+                file_status = versions.stamp(
+                    outcome.meta,
+                    outcome.meta["content_sha256"],
+                    earlier,
+                    run_id,
+                    outcome.fetched_at,
+                )
+                file_changes[file_status] += 1
+                assets_saved[document_url] = outcome.content_path
+                # The row goes in straight after the download, next to the page
+                # that linked the file.
+                pages.append(outcome)
+                log.info("Saved document %s -> %s", document_url, outcome.content_path)
+
+            # Earlier pages whose own address was just asked for. If that did not
+            # bring them back, the address they were once found at is asked too.
+            second_tries: list[tuple[str, versions.Version]] = []
+
             while pages_fetched < config.max_pages:
                 if not frontier:
                     use_sitemap()
-
-                if not frontier:
-                    break
 
                 remaining = (
                     config.max_pages
@@ -616,14 +740,36 @@ async def crawl_async(
                     tuple[str, int]
                 ] = []
 
-                while (
-                    frontier
-                    and len(batch)
-                    < batch_size
-                ):
-                    batch.append(
-                        frontier.pop()
-                    )
+                # Decided for the whole batch: while it runs, its links are not
+                # known yet, and they come before earlier pages.
+                recheck_now = (
+                    not frontier or pages_fetched >= config.max_pages - reserved_pages
+                )
+                # Pages whose own address did not answer: try where they were found.
+                recheck_pages[:0] = second_tries
+                second_tries = []
+
+                while len(batch) < batch_size:
+                    if recheck_pages and recheck_now:
+                        url, version = recheck_pages.pop(0)
+                        if url in written_canonical_urls:
+                            continue
+                        # At its own depth. Any less, and every crawl would
+                        # follow links deeper into the site than the last.
+                        depth = min(int(version.record.get("depth") or 0), config.max_depth)
+                        own = frontier.take(url, depth, "earlier crawl")
+                        if own:
+                            batch.append(own)
+                            if canonicalize(version.url) != url:
+                                second_tries.append((url, version))
+                            continue
+                        earlier = frontier.take(version.url, depth, "earlier crawl")
+                        if earlier:
+                            batch.append(earlier)
+                    elif frontier:
+                        batch.append(frontier.pop())
+                    else:
+                        break
 
                 if not batch:
                     break
@@ -684,6 +830,12 @@ async def crawl_async(
                         )
                         result.depth = depth
 
+                        if result.url != batch_url:
+                            # Sent on to a "not found" page: it is the address
+                            # asked for that is gone.
+                            result.detail = f"{result.detail} at {result.url}".strip()
+                            result.url = batch_url
+
                         skipped_pages.append(result)
 
                         follow(batch_url, result.links, depth)
@@ -691,6 +843,7 @@ async def crawl_async(
                         continue
 
                     raw_page = result
+                    earlier_urls = captured_from.get(batch_url, set())
 
                     if raw_page.url != batch_url:
                         # Redirected. The content belongs to the final address,
@@ -700,7 +853,10 @@ async def crawl_async(
                         if scope_reason is not None:
                             pages_skipped += 1
                             skip_page(
-                                batch_url, depth, scope_reason, f"redirected to {raw_page.url}"
+                                batch_url,
+                                depth,
+                                skips.MOVED if earlier_urls else scope_reason,
+                                f"redirected to {raw_page.url}",
                             )
                             continue
 
@@ -786,15 +942,23 @@ async def crawl_async(
 
                             continue
 
+                    moved = raw_page.url != batch_url and bool(earlier_urls - {canonical_url})
+
+                    if moved:
+                        skip_page(
+                            batch_url, depth, skips.MOVED, f"redirected to {raw_page.url}"
+                        )
+
                     if canonical_url in written_canonical_urls:
                         pages_skipped += 1
 
-                        skip_page(
-                            batch_url,
-                            depth,
-                            skips.DUPLICATE,
-                            f"{canonical_url} was already captured",
-                        )
+                        if not moved:
+                            skip_page(
+                                batch_url,
+                                depth,
+                                skips.DUPLICATE,
+                                f"{canonical_url} was already captured",
+                            )
 
                         log.info(
                             "Skipping duplicate "
@@ -954,6 +1118,8 @@ async def crawl_async(
                             ),
 
                             "content_sha256": hashlib.sha256(saved).hexdigest(),
+                            "heading": discovered.heading,
+                            "document_labels": discovered.document_labels,
                         },
                     )
 
@@ -1029,8 +1195,6 @@ async def crawl_async(
 
                             documents_seen.add(document_key)
 
-                            outcome: CrawledPage | Skip
-
                             scope_reason = rules.out_of_scope_reason(
                                 document_url,
                                 0,
@@ -1044,7 +1208,7 @@ async def crawl_async(
 
                             elif (
                                 documents_saved
-                                >= config.assets.max_documents
+                                >= config.assets.max_documents - reserved_files
                             ):
                                 outcome = Skip(
                                     url=document_url,
@@ -1056,79 +1220,52 @@ async def crawl_async(
                                 )
 
                             else:
-                                try:
-                                    outcome = await _download_document(
-                                        fetcher,
-                                        document_url,
-                                        document_key,
-                                        page_record,
-                                        documents_saved + 1,
-                                        docs_dir,
-                                        previous_versions.get(document_key),
-                                    )
-
-                                except Exception as exc:
-                                    log.exception(
-                                        "Failed to fetch "
-                                        "document %s",
-                                        document_url,
-                                    )
-
-                                    outcome = Skip(
-                                        url=document_url,
-                                        reason=skips.FETCH_FAILED,
-                                        detail=repr(exc),
-                                    )
-
-                            if isinstance(outcome, Skip):
-                                outcome.parent_url = canonical_url
-                                outcome.depth = depth + 1
-
-                                failed_documents.append(outcome)
-
-                                if outcome.reason in (
-                                    skips.FETCH_FAILED,
-                                    skips.WRITE_FAILED,
-                                ):
-                                    errors.append(
-                                        {
-                                            "url": document_url,
-                                            "stage": (
-                                                "fetch_document"
-                                                if outcome.reason
-                                                == skips.FETCH_FAILED
-                                                else "write_document"
-                                            ),
-                                            "error": outcome.detail,
-                                        }
-                                    )
-
+                                await keep_file(document_url, document_key, page_record)
                                 continue
 
-                            documents_saved += 1
+                            outcome.parent_url = canonical_url
+                            outcome.depth = depth + 1
+                            failed_documents.append(outcome)
 
-                            file_status = versions.stamp(
-                                outcome.meta,
-                                outcome.meta["content_sha256"],
-                                previous_versions.get(outcome.canonical_url),
-                                run_id,
-                                outcome.fetched_at,
-                            )
-                            file_changes[file_status] += 1
+                            if outcome.reason == skips.MAX_DOCUMENTS:
+                                turned_away[document_key] = (document_url, page_record, outcome)
 
-                            assets_saved[
-                                document_url
-                            ] = outcome.content_path
+            async def recheck(limit: int) -> None:
+                """Look at earlier files again, until `limit` files are saved."""
+                while (
+                    recheck_files
+                    and documents_saved < limit
+                    and config.assets.download_documents
+                ):
+                    document_key, version = recheck_files.pop(0)
+                    if not rules.in_scope(version.url, 0):
+                        continue
+                    if document_key in turned_away:
+                        failed_documents.remove(turned_away.pop(document_key)[2])
+                    elif document_key in documents_seen:
+                        continue
+                    documents_seen.add(document_key)
+                    # Only its depth and address are used, to describe the file.
+                    parent = CrawledPage.from_dict(
+                        {
+                            **version.record,
+                            "canonical_url": version.record.get("parent_url") or "",
+                            "depth": max(0, int(version.record.get("depth") or 0) - 1),
+                        }
+                    )
+                    await keep_file(version.url, document_key, parent)
 
-                            # The row goes in straight after the download,
-                            # next to the page that linked the file.
-                            pages.append(outcome)
+            # Earlier files get their share, then linked files that were turned
+            # away for it, then earlier files again with whatever is left.
+            await recheck(min(documents_saved + reserved_files, config.assets.max_documents))
 
-                            log.info(
-                                "Saved document %s -> %s",
-                                document_url,
-                                outcome.content_path,
-                            )
+            while turned_away and documents_saved < config.assets.max_documents:
+                document_key = next(iter(turned_away))
+                document_url, parent, skip = turned_away.pop(document_key)
+                failed_documents.remove(skip)
+                await keep_file(document_url, document_key, parent)
+
+            await recheck(config.assets.max_documents)
 
             # Whatever the budget left no room for is recorded as skipped below.
             use_sitemap()

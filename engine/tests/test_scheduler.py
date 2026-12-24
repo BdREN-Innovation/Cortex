@@ -313,11 +313,297 @@ def test_refresh_and_status(sites_file, uni, data, capsys):
         return code, "".join(capsys.readouterr())
 
     assert engine("refresh", "nowhere")[0] == 1
-    assert "full crawl done" in engine("refresh", "uni")[1]
-    assert "quick crawl done" in engine("refresh", "uni")[1]
+    assert "full done" in engine("refresh", "uni")[1]
+    assert "quick done" in engine("refresh", "uni")[1]
     assert engine("status")[0] == 0
 
     uni.down = True
     assert engine("refresh", "uni")[0] == 1
     code, report = engine("status")
     assert code == 1 and "FAILED 1 time(s)" in report
+
+
+# ── from a change on the site to a new answer ──────────────────────────────
+@pytest.fixture
+def indexed(sites_file, tmp_path):
+    (tmp_path / "index.uni.yaml").write_text("site: uni\nretrieval_mode: sparse\n")
+    sites_file.write_text(sites_file.read_text() + "    index: index.uni.yaml\n")
+    return sites_file
+
+
+def test_the_worker_carries_a_change_through_to_the_answers(indexed, uni, data):
+    from engine.knowledge.retriever import load_retriever
+
+    def found(question):
+        hits = load_retriever(data / "index/uni/live").retrieve(question, 3)
+        return " ".join(hit.text for hit in hits)
+
+    watch(indexed, data, once=True, poll_seconds=0.1)
+    store = Store(data)
+    assert store.get("uni", "index").error == "", (data / "schedule/uni-index.log").read_text()
+    assert "First notice" in found("first notice")
+
+    uni.put("/notice", "Notices", "/notice/1", "/notice/2")
+    uni.put("/notice/2", "Convocation postponed")
+    job = store.get("uni", "full")
+    job.started, job.succeeded = job.started - HOUR, job.succeeded - HOUR
+    store.put("uni", "full", job)
+    index = store.get("uni", "index")
+    index.succeeded = job.succeeded + 1
+    store.put("uni", "index", index)
+
+    watch(indexed, data, once=True, poll_seconds=0.1)
+    assert "Convocation postponed" in found("convocation")
+    assert "First notice" in found("first notice")
+
+
+def test_a_failing_index_does_not_hold_up_crawling(indexed, data):
+    site, store = load_sites(indexed)["uni"], Store(data)
+    now = 1_000_000_000.0
+    store.put("uni", "full", Job(started=now, succeeded=now))
+    assert next_kind(site, store, now + 1) == "index"
+    store.put("uni", "index", Job(started=now, failures=1, error="no key"))
+    assert next_kind(site, store, now + 1) is None
+    assert next_kind(site, store, now + 15 * 60) == "index"
+    store.put("uni", "index", Job(started=now + HOUR, failures=9, error="no key"))
+    assert next_kind(site, store, now + HOUR) == "quick"
+
+
+def test_an_index_config_of_another_site_is_refused(indexed, tmp_path):
+    (tmp_path / "index.uni.yaml").write_text("site: other\n")
+    with pytest.raises(ValueError, match="is for site 'other'"):
+        load_sites(indexed)
+
+
+def test_a_removed_page_is_noticed_though_nothing_links_to_it(site, uni, data, monkeypatch):
+    from datetime import timedelta
+
+    from engine.crawler import versions
+
+    monkeypatch.setattr(versions, "REMOVAL_GAP", timedelta(0))
+    uni.put("/notice", "Notices", "/notice/1", "/old", "/still-here")
+    uni.put("/old", "Old notice")
+    uni.put("/still-here", "Not linked any more, but there")
+    folder = data / "sites/uni"
+    run(site, "full", data)
+
+    uni.put("/notice", "Notices", "/notice/1")
+    del uni.pages["/old"]
+    run(site, "full", data)
+    assert versions.removals(folder) == ({f"{uni.url}/old"}, set())
+
+    # The next quick check settles it, without waiting for another full crawl.
+    uni.asked.clear()
+    run(site, "quick", data)
+    assert set(uni.asked) == {"/notice", "/old"}
+    assert versions.removals(folder) == (set(), {f"{uni.url}/old"})
+
+    # It is still asked for in full crawls, in case it comes back.
+    uni.asked.clear()
+    uni.put("/old", "Old notice, restored")
+    run(site, "full", data)
+    assert {"/old", "/still-here"} <= set(uni.asked)
+    assert versions.removals(folder) == (set(), set())
+
+
+# ── what a crawl looks at again ────────────────────────────────────────────
+def crawl_days(data, uni, count, **settings):
+    """Full crawls with a day between them, as the manifests tell it."""
+    from datetime import datetime, timedelta
+
+    from engine.crawler.pipeline import CrawlConfig, crawl
+
+    config = CrawlConfig.from_dict(
+        {
+            "site": "uni", "seeds": [f"{uni.url}/"], "sitemap": {"enabled": False},
+            "render": {"mode": "never"}, "fetch": {"delay_seconds": 1, "max_retries": 0},
+            **settings,
+        }
+    )
+    folder = data / "sites/uni"
+    for _ in range(count):
+        number = len(list(folder.glob("day-*"))) if folder.exists() else 0
+        run_dir = crawl(config, out_root=data, run_id=f"day-{number:02d}")
+        path = run_dir / "manifest.json"
+        manifest = json.loads(path.read_text())
+        started = datetime.fromisoformat("2026-01-01T00:00:00+00:00") + timedelta(days=number)
+        manifest["started_at"] = started.isoformat()
+        path.write_text(json.dumps(manifest))
+    return folder
+
+
+def test_removed_pages_are_noticed_on_a_site_bigger_than_the_budget(uni, data):
+    from engine.crawler import versions
+
+    names = [f"/p{n}" for n in range(7)]
+    uni.pages.clear()
+    uni.put("/", "Home", *names)
+    for name in names:
+        uni.put(name, name)
+    crawl_days(data, uni, 1, max_pages=5)
+
+    # Still more links than budget, and /p0 is gone from the site and its menu.
+    del uni.pages["/p0"]
+    uni.put("/", "Home", *names[1:], "/p7", "/p8")
+    uni.put("/p7", "/p7")
+    uni.put("/p8", "/p8")
+    folder = crawl_days(data, uni, 4, max_pages=5)
+    assert versions.removals(folder)[1] == {f"{uni.url}/p0"}
+
+
+def test_a_page_that_takes_a_new_name_leaves_the_old_one(uni, data):
+    from engine.crawler import versions
+
+    uni.pages.clear()
+    uni.put("/", "Home", "/fees")
+    uni.put("/fees", "Fees are 1000")
+    crawl_days(data, uni, 1)
+    uni.put("/fees", "Fees are 2000")
+    uni.pages["/fees"] = uni.pages["/fees"].replace(
+        "<head>", f'<head><link rel="canonical" href="{uni.url}/admission/fees">'
+    )
+    folder = crawl_days(data, uni, 2)
+    assert versions.removals(folder)[1] == {f"{uni.url}/fees"}
+
+
+def test_a_page_sent_to_a_not_found_page_is_gone(uni, data, monkeypatch):
+    from engine.crawler import versions
+
+    uni.pages.clear()
+    uni.put("/", "Home", "/old")
+    uni.put("/old", "Old")
+    uni.pages["/missing"] = "<title>Page not found</title><h1>Page not found</h1>"
+    crawl_days(data, uni, 1)
+
+    handler = uni.server.RequestHandlerClass
+    original = handler.do_GET
+
+    def redirect(self):
+        if self.path != "/old":
+            return original(self)
+        self.send_response(302)
+        self.send_header("Location", "/missing")
+        self.end_headers()
+
+    monkeypatch.setattr(handler, "do_GET", redirect)
+    folder = crawl_days(data, uni, 2)
+    assert versions.removals(folder)[1] == {f"{uni.url}/old"}
+
+
+def test_old_files_take_turns_and_a_challenge_proves_nothing(uni, data):
+    from engine.crawler import versions
+
+    names = [f"/f{n}.pdf" for n in range(6)]
+    uni.pages.clear()
+    for name in names:
+        uni.pages[name] = f"%PDF {name}"
+    uni.put("/", "Home", *names)
+    folder = crawl_days(data, uni, 1, assets={"max_documents": 6})
+
+    uni.put("/", "Home")
+    del uni.pages["/f5.pdf"]
+    uni.pages["/f0.pdf"] = "<html><title>Just a moment...</title><body>wait</body></html>"
+    crawl_days(data, uni, 5, assets={"max_documents": 2})
+    assert versions.removals(folder)[1] == {f"{uni.url}/f5.pdf"}
+
+
+def test_new_files_get_the_room_that_old_ones_did_not_use(uni, data):
+    names = [f"/f{n}.pdf" for n in range(9)]
+    uni.pages.clear()
+    for name in [*names, "/new.pdf"]:
+        uni.pages[name] = f"%PDF {name}"
+    uni.put("/", "Home", *names)
+    crawl_days(data, uni, 1, assets={"max_documents": 10})
+    uni.put("/", "Home", *names, "/new.pdf")
+    uni.asked.clear()
+    folder = crawl_days(data, uni, 1, assets={"max_documents": 10})
+    assert "/new.pdf" in uni.asked
+    assert (folder / "day-01/failed_documents.jsonl").read_text() == ""
+
+
+def test_dropping_an_alias_does_not_remove_the_page(uni, data):
+    from engine.crawler import versions
+
+    uni.pages.clear()
+    uni.put("/", "Home", "/index.php/about")
+    uni.put("/index.php/about", "About")
+    uni.pages["/index.php/about"] = uni.pages["/index.php/about"].replace(
+        "<head>", f'<head><link rel="canonical" href="{uni.url}/about">'
+    )
+    folder = crawl_days(data, uni, 1)
+    del uni.pages["/index.php/about"]
+    uni.put("/about", "About")
+    uni.put("/", "Home")
+    uni.asked.clear()
+    crawl_days(data, uni, 2)
+    assert "/about" in uni.asked
+    assert versions.removals(folder) == (set(), set())
+
+    # Gone from both addresses, it is gone.
+    del uni.pages["/about"]
+    crawl_days(data, uni, 2)
+    assert versions.removals(folder)[1] == {f"{uni.url}/about"}
+
+
+def test_an_endless_calendar_does_not_grow_with_every_crawl(uni, data):
+    uni.pages.clear()
+    uni.put("/", "Home", "/m0")
+    for month in range(12):
+        uni.put(f"/m{month}", f"Month {month}", f"/m{month + 1}")
+    folder = crawl_days(data, uni, 4, max_depth=3)
+    sizes = [
+        len((folder / f"day-{n:02d}/pages.jsonl").read_text().splitlines()) for n in range(4)
+    ]
+    assert sizes == [4, 4, 4, 4]
+
+
+def test_a_quick_crawl_sees_a_page_that_came_back(uni, data):
+    from engine.crawler import versions
+    from engine.crawler.pipeline import CrawlConfig, crawl
+
+    uni.pages.clear()
+    uni.put("/", "Home", "/a")
+    uni.put("/a", "Notice")
+    crawl_days(data, uni, 1)
+    notice = uni.pages.pop("/a")
+    folder = crawl_days(data, uni, 2)
+    assert versions.removals(folder)[1] == {f"{uni.url}/a"}
+
+    uni.pages["/a"] = notice
+    config = CrawlConfig.from_dict(
+        {"site": "uni", "seeds": [f"{uni.url}/"], "sitemap": {"enabled": False},
+         "render": {"mode": "never"}, "fetch": {"delay_seconds": 1}}
+    )
+    crawl(config, out_root=data, run_id="quick", quick=True)
+    assert versions.removals(folder) == (set(), set())
+
+
+def test_an_address_that_never_worked_does_not_keep_a_deleted_page(tmp_path):
+    from engine.crawler import versions
+
+    def run(day, rows, skipped):
+        folder = tmp_path / f"day-{day}"
+        folder.mkdir()
+        at = f"2026-01-0{day}T00:00:00+00:00"
+        (folder / "manifest.json").write_text(json.dumps({"started_at": at}))
+        (folder / "pages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (folder / "skipped_pages.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in skipped)
+        )
+
+    home = {"canonical_url": "http://u.test/", "url": "http://u.test/"}
+    page = {"canonical_url": "http://www.u.test/a", "url": "http://u.test/a"}
+    skipped = [
+        {"url": "http://www.u.test/a", "reason": "fetch_failed", "status": 0},
+        {"url": "http://u.test/a", "reason": "http_4xx", "status": 404},
+    ]
+    run(1, [home, page], [])
+    run(2, [home], skipped)
+    run(3, [home], skipped)
+    assert versions.removals(tmp_path) == (set(), {"http://www.u.test/a"})
+
+    # Once that address has worked, a failure there is only a failure.
+    run(4, [home, {**page, "url": "http://www.u.test/a"}], [])
+    run(5, [home], skipped)
+    run(6, [home], skipped)
+    assert versions.removals(tmp_path) == (set(), set())

@@ -37,6 +37,8 @@ BLOCKED = "blocked"
 NOT_HTML = "not_html"
 # Its canonical URL was already captured from another address.
 DUPLICATE = "duplicate"
+# Captured before, but its address now leads somewhere else.
+MOVED = "moved"
 # Still queued when max_pages was reached.
 MAX_PAGES = "max_pages"
 # Linked after assets.max_documents files had been saved.

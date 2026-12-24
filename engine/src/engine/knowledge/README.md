@@ -167,6 +167,35 @@ entirely your call.
 
 ---
 
+### The live index
+
+`engine index` builds an index from one documents.jsonl, for experiments. The index
+that answers people is `data/index/<site>/live`, kept by `updater.py`:
+
+```bash
+uv run engine refresh cuet                 # crawl what changes often, then index
+uv run engine refresh cuet --kind index    # index only
+uv run engine ask "..." --index data/index/cuet/live
+```
+
+* `engine watch` updates it after each crawl, for sites with `index:` in
+  `configs/sites.yaml`. It uses that `index.<site>.yaml` and needs the same keys.
+* Only pages whose content changed are read again, and only passages with new text
+  are embedded. Settings changes apply on the next update by themselves; after
+  changing the *extraction code*, run `refresh <site> --rebuild`.
+* A new version is written beside the old one and switched to at the end, so a
+  failed update leaves the old answers in place. Reopen the index to see the new one.
+* With Qdrant it fills its own collection, `<collection>-live-<model>`, and can
+  refill it without embedding again. Only one machine may keep a site's index.
+* If more than a fifth of the documents vanish at once they are kept and `status`
+  warns, because that is usually a broken site. `--allow-removals` accepts it.
+* Passport clearance notices (NOC), and unreadable files that may be one, are
+  withheld: see `private.py`. `live/report.json` lists them, with everything the
+  last update did. To release one withheld by mistake, move its line in
+  `live/withheld.json` from `withheld` to `released`.
+* A changed model or backend gets a new collection, and the old one is deleted.
+* Each passage's `meta` says which `version` of the page it is and since when.
+
 ## 5. Fixing a site the extractor gets wrong
 
 Config, not code — so nobody edits a shared module:

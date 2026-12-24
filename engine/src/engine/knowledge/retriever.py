@@ -10,6 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from engine.contracts.documents import Chunk
+from engine.knowledge.store import resolve_index
 from engine.contracts.jsonio import read_jsonl
 from engine.contracts.retrieval import RetrievedChunk
 from engine.knowledge.embedding import Embedder, build_embedder
@@ -522,7 +523,7 @@ def load_retriever(
     corpus_path: str | Path | None = None,
 ) -> DenseRetriever | SparseRetriever | HybridRetriever:
 
-    index_dir = Path(index_dir)
+    index_dir = resolve_index(index_dir)
 
     meta = load_index_meta(
         index_dir

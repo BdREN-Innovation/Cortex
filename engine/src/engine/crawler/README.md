@@ -147,7 +147,14 @@ uv run engine refresh cuet       # update one site now
   already saved is touched. Each crawl's output is in `data/schedule/<site>-<kind>.log`.
 * For alerts, run `engine status` from whatever monitors the server.
 * A quick run's folder holds only what it visited, **not the whole site**. Do not
-  index it as if it were.
+  give it to `engine index`; the live index below reads all runs together.
+* With an `index:` config in the list, the search index is brought in line after
+  every crawl that worked. See "The live index" in `knowledge/README.md`.
+* A page counts as removed once the site has said "not found" (or sent visitors
+  elsewhere) in two runs at least an hour apart. A timeout, a server error or a
+  crawl that captured nothing never removes one. A fifth of a full crawl's budget
+  goes to earlier pages that no link led to, in turns, so on a site much bigger than
+  `max_pages` a removal can take several weeks to show. Raise `max_pages` there.
 * Unchanged pages and files are hard links to the earlier copy, so they take no
   extra space. Copying `data/` elsewhere needs `rsync -H` to keep it that way.
 

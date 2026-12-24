@@ -97,24 +97,32 @@ def cmd_refresh(args: argparse.Namespace) -> int:
         return 1
 
     site = sites[args.site]
-    kind = args.kind
-    if kind is None:
+    if args.kind:
+        kinds = [args.kind]
+    elif args.rebuild or args.allow_removals:
+        kinds = ["index"]
+    else:
         crawled = Store(args.data_root).get(site.name, "full").succeeded
-        kind = "quick" if site.quick_pages and crawled else "full"
+        kinds = ["quick" if site.quick_pages and crawled else "full"]
+        kinds += ["index"] if site.index else []
 
-    try:
-        job = run(site, kind, args.data_root)
-    except Busy:
-        print(f"{site.name} is being crawled right now", file=sys.stderr)
-        return 1
+    for kind in kinds:
+        try:
+            job = run(site, kind, args.data_root, args.rebuild, args.allow_removals)
+        except Busy:
+            print(f"{site.name} has a job running right now", file=sys.stderr)
+            return 1
 
-    if job.error:
-        print(f"\n{site.name}: {kind} crawl failed: {job.error}", file=sys.stderr)
-        return 1
-    print(f"\n{site.name}: {kind} crawl done: {job.summary}")
-    if job.warning:
-        print(f"WARNING {job.warning}")
-    print(f"run -> {Path(args.data_root) / 'sites' / site.name / job.run_id}")
+        if job.error:
+            print(f"\n{site.name}: {kind} failed: {job.error}", file=sys.stderr)
+            return 1
+        print(f"\n{site.name}: {kind} done: {job.summary}")
+        if job.warning:
+            print(f"WARNING {job.warning}")
+        if kind == "index":
+            print(f"index -> {Path(args.data_root) / 'index' / site.name / 'live'}")
+        else:
+            print(f"run -> {Path(args.data_root) / 'sites' / site.name / job.run_id}")
     return 0
 
 
@@ -273,7 +281,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     refresh = sub.add_parser("refresh", help="update one listed site right now")
     refresh.add_argument("site")
-    refresh.add_argument("--kind", choices=["quick", "full"], help="default: quick if possible")
+    refresh.add_argument(
+        "--kind",
+        choices=["quick", "full", "index"],
+        help="do only this; default: a quick crawl if possible, then the index",
+    )
+    refresh.add_argument(
+        "--rebuild", action="store_true", help="index: read every saved page and file again"
+    )
+    refresh.add_argument(
+        "--allow-removals",
+        action="store_true",
+        help="index: accept that a large part of the site is gone",
+    )
     refresh.set_defaults(func=cmd_refresh)
 
     status = sub.add_parser("status", help="scheduled crawls: last, next and failing")

@@ -303,6 +303,31 @@ class QdrantStore:
             self._client.upsert(collection_name=self.collection, points=batch, wait=True)
         log.info("qdrant: upserted %d point(s) into %r", len(points), self.collection)
 
+    def point_ids(self) -> set[str]:
+        """The id of every point in the collection."""
+        ids: set[str] = set()
+        offset = None
+        while True:
+            points, offset = self._client.scroll(
+                collection_name=self.collection,
+                limit=1000,
+                offset=offset,
+                with_payload=False,
+                with_vectors=False,
+            )
+            ids.update(str(point.id) for point in points)
+            if offset is None:
+                return ids
+
+    def delete(self, point_ids: set[str]) -> None:
+        ordered = sorted(point_ids)
+        for start in range(0, len(ordered), 500):
+            self._client.delete(
+                collection_name=self.collection,
+                points_selector=self._qmodels.PointIdsList(points=ordered[start : start + 500]),
+                wait=True,
+            )
+
     def search(self, query: np.ndarray, top_k: int) -> list[tuple[Chunk, float]]:
         query = np.asarray(query, dtype=np.float32).reshape(-1)
         result = self._client.query_points(
@@ -342,6 +367,28 @@ def build_store(
             collection=collection, dimensions=dimensions, recreate=recreate, ensure=ensure
         )
     raise ValueError(f"Unknown backend: {backend!r}. Supported: 'numpy', 'qdrant'.")
+
+
+def drop_collection(collection: str) -> None:
+    """Delete a Qdrant collection for good. Only for one the caller filled itself."""
+    from qdrant_client import QdrantClient
+
+    client = QdrantClient(
+        url=os.environ.get("QDRANT_URL"), api_key=os.environ.get("QDRANT_API_KEY"), timeout=120.0
+    )
+    if client.collection_exists(collection):
+        client.delete_collection(collection)
+
+
+def resolve_index(path: str | Path) -> Path:
+    """The directory to read an index from.
+
+    An index kept up to date (see updater.py) is a folder of generations, with
+    `current.json` naming the one in use. Any other index is its own directory.
+    """
+    path = Path(path)
+    pointer = path / "current.json"
+    return path / read_json(pointer)["generation"] if pointer.is_file() else path
 
 
 def save_index_meta(path: str | Path, meta: IndexMeta) -> None:

@@ -7,6 +7,11 @@
 # quick: visits only quick_pages and links on them not seen before.
 # full:  crawls the whole site.
 #
+# index: the search index is brought in line after every crawl that worked, using
+#        this index config. Leave it out to crawl only. Ask it with
+#        `engine ask "..." --index data/index/<site>/live`. An `extract:` config
+#        can be named the same way.
+#
 # url uses the default crawl settings; config names a crawl.<site>.yaml instead.
 #
 # Only bdren.net.bd is our own network. Keep other sites at 6h or slower, and
@@ -20,6 +25,7 @@ sites:
       - https://www.bdren.net.bd/events
     quick_every: 2h
     full_every: 7d
+    index: index.bdren.yaml
 
   - url: https://cuet.ac.bd/
     quick_pages:
