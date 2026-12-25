@@ -448,3 +448,15 @@ def test_a_docling_table_gives_the_same_rows():
     assert flatten(docling_grid({"grid": grid})) == (
         [], [["Programme", "Fees – Theory", "Fees – Lab"], ["CSE", "10", "20"]]
     )
+
+
+@pytest.mark.parametrize("title, heading, expected", [
+    ("The University", "Civil Engineering", "Civil Engineering | The University"),
+    ("Civil Engineering - The University", "civil  engineering", None),
+    ("The University", "", None),
+    ("The University", "word " * 40, None),
+    ("", "Civil Engineering", "Civil Engineering"),
+])
+def test_a_title_says_what_the_page_is_about(title, heading, expected):
+    html = f"<title>{title}</title><h1> </h1><h1>{heading}</h1><main>Text</main>"
+    assert extract(html, "u").title == (title if expected is None else expected)

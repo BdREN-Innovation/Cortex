@@ -1092,3 +1092,13 @@ def test_a_damaged_list_of_private_files_is_named(crawls, update, live):
     (live / "withheld.json").write_text("")
     with pytest.raises(ValueError, match="withheld.json is damaged"):
         update()
+
+
+def test_a_short_page_is_kept_when_it_says_how_to_reach_someone(crawls, update):
+    crawls.run({
+        "/mail": "Head of Civil Engineering headce@uni.test",
+        "/phone": "Registrar 02-334490141, Ext: 2100",
+        "/dates": "Session 2024-2025, updated 2026-12-25",
+        "/empty": "No Research added!",
+    })
+    assert update().new == [BASE + "/mail", BASE + "/phone"]

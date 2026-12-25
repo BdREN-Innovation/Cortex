@@ -21,6 +21,7 @@
 
 sites:
   - config: crawl.bdren.yaml
+    max_pages: 600                  # about 380 pages in December 2026
     quick_pages:
       - https://www.bdren.net.bd/notices
       - https://www.bdren.net.bd/news
@@ -30,7 +31,7 @@ sites:
     index: index.bdren.yaml
 
   - url: https://cuet.ac.bd/
-    max_pages: 1000                 # about 700 pages in December 2026
+    max_pages: 2000                 # about 1500 pages in December 2026
     quick_pages:
       - https://cuet.ac.bd/
       - https://cuet.ac.bd/notices/all-notice

@@ -105,6 +105,20 @@ def _collapse_blank_lines(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _title(soup: BeautifulSoup) -> str:
+    """The page's title, with its main heading in front when the title lacks it.
+
+    Many sites give every page the same title, the university's name. The heading is
+    then the only place that says which department or person a page is about.
+    """
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    headings = (" ".join(h1.get_text(" ").split()) for h1 in soup.find_all("h1"))
+    heading = next(filter(None, headings), "")
+    if not heading or len(heading) > 150 or heading.casefold() in title.casefold():
+        return title
+    return f"{heading} | {title}" if title else heading
+
+
 def extract(html: str, url: str, selectors: SiteSelectors | None = None) -> Extracted:
     selectors = selectors or SiteSelectors()
     soup = BeautifulSoup(html, "html.parser")
@@ -114,7 +128,7 @@ def extract(html: str, url: str, selectors: SiteSelectors | None = None) -> Extr
         for el in soup.select(sel):
             el.decompose()
 
-    title = soup.title.get_text(strip=True) if soup.title else ""
+    title = _title(soup)
 
     meta = {}
     desc = soup.find("meta", attrs={"name": "description"})

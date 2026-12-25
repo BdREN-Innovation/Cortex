@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -143,12 +144,17 @@ def _section_path_for(page: CrawledPage) -> list[str]:
     return []
 
 
+# An email address or a phone number. A page that has one is worth keeping however
+# short it is: many staff profiles are a name, a post and how to reach the person.
+CONTACT = re.compile(r"[\w.+-]+@[\w-]+\.\w|(?<![\w/-])\+?\d(?:[ ()-]{0,2}\d){8,13}(?![\w/-])")
+
+
 def _process_html(run_dir: Path, page: CrawledPage, config: ExtractConfig) -> CleanDocument | None:
     html_path = run_dir / page.content_path
     html = html_path.read_text(encoding="utf-8", errors="replace")
     result = extract(html, url=page.url, selectors=config.selectors)
 
-    if len(result.text.strip()) < config.min_text_chars:
+    if len(result.text.strip()) < config.min_text_chars and not CONTACT.search(result.text):
         log.info("drop thin page: %s (%d chars)", page.url, len(result.text.strip()))
         return None
 
