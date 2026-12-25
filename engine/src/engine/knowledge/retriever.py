@@ -13,7 +13,8 @@ from engine.contracts.documents import Chunk
 from engine.contracts.jsonio import read_jsonl
 from engine.contracts.retrieval import RetrievedChunk
 from engine.knowledge.embedding import Embedder, build_embedder
-from engine.knowledge.store import NumpyStore, QdrantStore, load_index_meta
+from engine.knowledge.store import SPARSE_ONLY, NumpyStore, QdrantStore, load_index_meta
+from engine.knowledge.words import QUESTION_WORDS, stem
 
 
 log = logging.getLogger(__name__)
@@ -30,6 +31,49 @@ def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall((text or "").lower())
 
 
+def _only_university(
+    results: list[tuple[Chunk, float]],
+    university_id: str,
+    source: str,
+) -> list[tuple[Chunk, float]]:
+    """Drop every result that belongs to another university.
+
+    A chunk with no university_id cannot be verified, so it raises: dropping
+    it would make an index built before the field existed look merely empty.
+    """
+    kept = []
+    foreign: set[str] = set()
+
+    for chunk, score in results:
+        if not chunk.university_id:
+            raise ValueError(
+                f"{source}: chunk {chunk.chunk_id} has no university_id, so it "
+                f"cannot be confirmed as {university_id!r}. This index predates "
+                "the university check; rebuild it with `engine index`."
+            )
+        if chunk.university_id == university_id:
+            kept.append((chunk, score))
+        else:
+            foreign.add(chunk.university_id)
+
+    if foreign:
+        log.error(
+            "%s: rejected %d chunk(s) from %s while serving %r",
+            source,
+            len(results) - len(kept),
+            sorted(foreign),
+            university_id,
+        )
+
+    return kept
+
+
+def _require_university(university_id: str) -> str:
+    if not university_id:
+        raise ValueError("A retriever needs the university_id it serves")
+    return university_id
+
+
 def _to_retrieved(chunk: Chunk, score: float) -> RetrievedChunk:
     return RetrievedChunk(
         chunk_id=chunk.chunk_id,
@@ -39,6 +83,7 @@ def _to_retrieved(chunk: Chunk, score: float) -> RetrievedChunk:
         canonical_url=chunk.canonical_url,
         title=chunk.title,
         section_path=list(chunk.section_path),
+        university_id=chunk.university_id,
     )
 
 
@@ -50,7 +95,15 @@ def _to_retrieved(chunk: Chunk, score: float) -> RetrievedChunk:
 class DenseRetriever:
     """Cohere query embedding + existing vector-store search."""
 
-    def __init__(self, store, embedder: Embedder, index_id: str = ""):
+    def __init__(
+        self,
+        store,
+        embedder: Embedder,
+        index_id: str = "",
+        *,
+        university_id: str,
+    ):
+        self.university_id = _require_university(university_id)
         self.store = store
         self.embedder = embedder
         self.index_id = index_id
@@ -72,6 +125,11 @@ class DenseRetriever:
         results = self.store.search(
             vector,
             top_k,
+        )
+        results = _only_university(
+            results,
+            self.university_id,
+            f"index {self.index_id or '<unnamed>'}",
         )
 
         return [
@@ -97,7 +155,15 @@ class SparseRetriever:
         chunks: list[Chunk],
         k1: float = 1.5,
         b: float = 0.75,
+        *,
+        university_id: str,
+        source: str = "sparse corpus",
+        english_search: bool = False,
+        index_id: str = "",
     ):
+        self.index_id = index_id
+        self.english_search = english_search
+
         if k1 <= 0:
             raise ValueError("BM25 k1 must be greater than 0")
 
@@ -107,10 +173,21 @@ class SparseRetriever:
         self.k1 = float(k1)
         self.b = float(b)
 
-        self._chunks = list(chunks)
+        self.university_id = _require_university(university_id)
+
+        # Checked once here, before scoring, so another university's text
+        # cannot influence BM25 term statistics either.
+        self._chunks = [
+            chunk
+            for chunk, _ in _only_university(
+                [(chunk, 0.0) for chunk in chunks],
+                self.university_id,
+                source,
+            )
+        ]
 
         self._doc_tokens = [
-            _tokenize(chunk.text)
+            self._terms(f"{chunk.title}\n{chunk.text}" if english_search else chunk.text)
             for chunk in self._chunks
         ]
 
@@ -156,6 +233,10 @@ class SparseRetriever:
             for term, postings in self._postings.items()
         }
 
+    def _terms(self, text: str) -> list[str]:
+        words = _tokenize(text)
+        return [stem(word) for word in words] if self.english_search else words
+
     def retrieve(
         self,
         question: str,
@@ -172,8 +253,14 @@ class SparseRetriever:
 
         # Score each unique query term once.
         query_terms = dict.fromkeys(
-            _tokenize(question)
+            self._terms(question)
         )
+        if self.english_search:
+            query_terms = [
+                term
+                for term in query_terms
+                if term not in QUESTION_WORDS and term != self.university_id
+            ]
 
         for term in query_terms:
 
@@ -233,6 +320,9 @@ class SparseRetriever:
         *,
         k1: float = 1.5,
         b: float = 0.75,
+        university_id: str,
+        english_search: bool = False,
+        index_id: str = "",
     ) -> "SparseRetriever":
 
         chunks_path = Path(chunks_path)
@@ -261,6 +351,10 @@ class SparseRetriever:
             chunks,
             k1=k1,
             b=b,
+            university_id=university_id,
+            source=str(chunks_path),
+            english_search=english_search,
+            index_id=index_id,
         )
 
 
@@ -318,6 +412,9 @@ def reciprocal_rank_fusion(
             section_path=list(
                 chunks_by_id[chunk_id].section_path
             ),
+            university_id=(
+                chunks_by_id[chunk_id].university_id
+            ),
         )
         for chunk_id in ordered_ids
     ]
@@ -333,6 +430,13 @@ class HybridRetriever:
         candidate_k: int = 20,
         rrf_k: int = 60,
     ):
+        if dense.university_id != sparse.university_id:
+            raise ValueError(
+                f"Dense retrieval serves {dense.university_id!r} but sparse "
+                f"serves {sparse.university_id!r}"
+            )
+
+        self.university_id = dense.university_id
         self.dense = dense
         self.sparse = sparse
         self.candidate_k = max(
@@ -513,6 +617,7 @@ def _build_dense(
         store=store,
         embedder=embedder,
         index_id=meta.index_id,
+        university_id=meta.site,
     )
 
 
@@ -540,6 +645,13 @@ def load_retriever(
         mode,
     )
 
+    if meta.backend == SPARSE_ONLY and mode != "sparse":
+        raise ValueError(
+            f"{index_dir} was built for keyword search only and holds no vectors, "
+            f"so it cannot run in {mode} mode. Rebuild it with an embedding provider."
+        )
+    english_search = bool(config.get("english_search", False))
+
     # Sparse does not require Cohere/Qdrant.
     if mode == "sparse":
 
@@ -551,7 +663,10 @@ def load_retriever(
         )
 
         return SparseRetriever.load(
-            chunks_path
+            chunks_path,
+            university_id=meta.site,
+            english_search=english_search,
+            index_id=meta.index_id,
         )
 
     dense = _build_dense(
@@ -572,7 +687,9 @@ def load_retriever(
     )
 
     sparse = SparseRetriever.load(
-        chunks_path
+        chunks_path,
+        university_id=meta.site,
+        english_search=english_search,
     )
 
     return HybridRetriever(

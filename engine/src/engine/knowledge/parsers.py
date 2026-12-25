@@ -12,10 +12,9 @@ that's all resolved here.
 """
 
 import zipfile
-import subprocess
-import tempfile
-from pathlib import Path
+from collections.abc import Callable
 
+from .office import converted
 from .pdf import (
     extract_pymupdf,
     extract_pdfplumber,
@@ -43,25 +42,7 @@ PDF_ENGINES = {
 MIN_TRUSTED_CHARS = 30  # comfortably below the shortest real doc in the CUET corpus (334 chars)
 
 def parse_doc(path: str) -> dict:
-    with tempfile.TemporaryDirectory() as tmp:
-
-        subprocess.run(
-            [
-                r"C:\Program Files\LibreOffice\program\soffice.exe",
-                "--headless",
-                "--convert-to",
-                "docx",
-                "--outdir",
-                tmp,
-                path,
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        docx_path = Path(tmp) / (Path(path).stem + ".docx")
-
+    with converted(path) as docx_path:
         return parse_docx(str(docx_path))
 
 def parse_pdf(path: str, engine: str = "auto") -> dict:
@@ -166,6 +147,20 @@ def parse_document(path: str) -> dict:
     if file_type == "doc":
         return parse_doc(path)
     raise ValueError(f"Unsupported or unrecognized file type: {path}")
+
+
+def build_parser(name: str) -> Callable[[str], dict]:
+    """Map `parser:` in an extract config to a parser. Settings are checked
+    here, so a missing key stops the run instead of failing every file."""
+    if not name:
+        return parse_document
+    if name in ("docling", "docling-rapidocr"):
+        from .docling import DoclingParser
+
+        return DoclingParser.from_env(rapidocr=name == "docling-rapidocr")
+    raise ValueError(
+        f"Unknown parser: {name!r}. Supported: '' (built in), 'docling', 'docling-rapidocr'."
+    )
 
 
 def ingest_batch(paths: list[str]) -> tuple[list[dict], list[dict]]:

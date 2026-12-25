@@ -232,6 +232,14 @@ def _chunk_id(doc_id: str, ordinal: int) -> str:
     return hashlib.sha256(f"{doc_id}:{ordinal}".encode("utf-8")).hexdigest()[:16]
 
 
+def _page_span(page_offsets: list[list[int]], start: int, end: int) -> dict:
+    """The file pages a chunk covers, so a citation can say "page 4"."""
+    before = [page for offset, page in page_offsets if offset <= start]
+    inside = [page for offset, page in page_offsets if start < offset < end]
+    pages = before[-1:] + inside
+    return {"page_start": pages[0], "page_end": pages[-1]} if pages else {}
+
+
 def chunk_document(doc: CleanDocument, config: ChunkConfig | None = None) -> list[Chunk]:
     config = config or ChunkConfig()
     text = doc.text
@@ -264,6 +272,10 @@ def chunk_document(doc: CleanDocument, config: ChunkConfig | None = None) -> lis
             merged = [(merged[0][0], second_end)] + merged[2:]
         spans = merged
 
+    # Offsets describe the whole document; each chunk keeps only its own pages.
+    meta = {key: value for key, value in doc.meta.items() if key != "page_offsets"}
+    page_offsets = doc.meta.get("page_offsets") or []
+
     chunks = []
     for ordinal, (start, end) in enumerate(spans):
         chunk_text = text[start:end].strip()
@@ -278,7 +290,9 @@ def chunk_document(doc: CleanDocument, config: ChunkConfig | None = None) -> lis
             title=doc.title,
             section_path=doc.section_path,
             token_estimate=estimate_tokens(chunk_text),
-            meta=doc.meta,
+            meta={**meta, **_page_span(page_offsets, start, end)},
+            file_type=doc.file_type,
+            page_type=doc.page_type,
         ))
     return chunks
 

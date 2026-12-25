@@ -64,6 +64,10 @@ class VectorStore(Protocol):
     def save(self, path: str | Path) -> None: ...
 
 
+# The `backend` of an index that holds chunks for keyword search and no vectors.
+SPARSE_ONLY = "none"
+
+
 @dataclass
 class IndexMeta:
     """Written as index_meta.json beside an index.
