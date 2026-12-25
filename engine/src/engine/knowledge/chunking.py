@@ -385,6 +385,8 @@ def _from_document(doc: CleanDocument, pages: dict) -> dict:
         "canonical_url": doc.canonical_url,
         "title": doc.title,
         "section_path": doc.section_path,
+        "file_type": doc.file_type,
+        "page_type": doc.page_type,
         "meta": {**meta, **pages},
     }
 

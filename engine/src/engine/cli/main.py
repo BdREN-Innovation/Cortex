@@ -186,14 +186,21 @@ def cmd_index(args: argparse.Namespace) -> int:
 
 # ── ask ────────────────────────────────────────────────────────────────────
 def cmd_ask(args: argparse.Namespace) -> int:
+    from engine.knowledge.graph_answers import GraphAnswers
     from engine.knowledge.rag import RagConfig, answer
     from engine.knowledge.retriever import load_retriever
 
+    if not args.index and not args.graph:
+        raise SystemExit("engine ask needs --index, --graph, or both")
+
     payload = _load_yaml(args.config) if args.config else {}
+    # An eval config keeps these under `rag:`; a bare rag config is fine too.
+    payload = dict(payload.get("rag") or payload)
     payload.update(_overrides(provider=args.provider, model=args.model, top_k=args.top_k))
 
-    retriever = load_retriever(args.index)
-    result = answer(args.question, retriever, RagConfig.from_dict(payload))
+    retriever = load_retriever(args.index) if args.index else None
+    graph = GraphAnswers.open(args.graph) if args.graph else None
+    result = answer(args.question, retriever, RagConfig.from_dict(payload), graph=graph)
 
     print(f"\n{result.text}\n")
     if result.citations:
@@ -202,7 +209,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
             where = " > ".join(citation.section_path) if citation.section_path else citation.title
             print(f"  [{position}] {where or citation.canonical_url}")
             print(f"      {citation.canonical_url}")
-    print(f"\n({result.latency_ms} ms, {len(result.retrieved_chunk_ids)} chunks retrieved)")
+    found = f"{len(result.retrieved_chunk_ids)} chunks retrieved"
+    print(f"\n({result.latency_ms} ms, {'from the graph' if result.provider == 'graph' else found})")
     return 0
 
 
@@ -325,7 +333,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     ask = sub.add_parser("ask", help="ask the knowledge base a question")
     ask.add_argument("question")
-    ask.add_argument("--index", required=True, help="path to an index directory")
+    ask.add_argument("--index", help="path to an index directory")
+    ask.add_argument("--graph", help="a graph.sqlite, for people and department questions")
     ask.add_argument("--config", help="configs/eval.<site>.yaml, for the rag settings")
     ask.add_argument("--provider", help="generation provider, overrides the config")
     ask.add_argument("--model", help="overrides the config")

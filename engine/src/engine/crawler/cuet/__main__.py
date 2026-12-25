@@ -9,14 +9,14 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import audit, config, content, discover, files, merge, verify
+from . import audit, combine, config, content, discover, files, graph, merge, verify
 from .api import Client
 from .builders import PORTIONS, portion_names
 
 log = logging.getLogger("cuet_scraper")
 
 STAGES = ("discover", "content", "merge", "plan", "capture", "reharvest",
-          "files", "audit", "verify", "all")
+          "files", "audit", "verify", "file-list", "combine", "graph", "all")
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -154,6 +154,18 @@ def main(argv: list[str] | None = None) -> int:
             elif stage == "merge":
                 report = merge.run(out)
                 summary["merged"] = report
+
+            elif stage == "file-list":
+                summary["file_list"] = combine.write_file_list(out)
+
+            elif stage == "combine":
+                report = combine.run(out)
+                summary["combined"] = report["documents"]
+
+            elif stage == "graph":
+                report = graph.run(out)
+                summary["graph"] = {"entities": report["entities"],
+                                    "relationships": report["relationships"]}
 
             elif stage == "files":
                 result = files.run(client, out, force=args.force, limit=args.limit)

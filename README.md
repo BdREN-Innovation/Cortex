@@ -445,7 +445,7 @@ Each becomes usable as the team that owns it finishes their part.
 | `engine crawl --config configs/crawl.<site>.yaml` | Capture a site → `pages.jsonl` + bytes | A |
 | `engine extract --run data/sites/<site>/<run>` | Bytes → `documents.jsonl` | B |
 | `engine index --documents <path> --site <site>` | Chunk, embed, store | B |
-| `engine ask "<question>" --index <dir>` | Answer with citations | B |
+| `engine ask "<question>" --index <dir>` | Answer with citations. `--graph <graph.sqlite>` answers people and department questions from the graph first; it also works without `--index` | B |
 | `engine eval --dataset <path> --index <dir>` | Scorecard | C |
 
 The whole chain against the bundled fixture site, which needs no network:

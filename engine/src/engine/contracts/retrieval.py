@@ -20,6 +20,7 @@ class RetrievedChunk:
     canonical_url: str = ""
     title: str = ""
     section_path: list[str] = field(default_factory=list)
+    university_id: str = ""
 
 
 @runtime_checkable

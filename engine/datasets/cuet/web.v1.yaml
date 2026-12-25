@@ -1,0 +1,304 @@
+# Questions answered by CUET's web pages alone (no PDFs), written from the pages.
+# The unanswerable ones were checked: the pages do not say.
+
+cases:
+  - case_id: "web_001"
+    question: "When was CUET established?"
+    answerable: true
+    relevant_doc_ids: ["6db97eb0ea606503"]
+    expected_answer_contains: ["2003"]
+    tags: ["web"]
+
+  - case_id: "web_002"
+    question: "How large is the CUET campus?"
+    answerable: true
+    relevant_doc_ids: ["6db97eb0ea606503"]
+    expected_answer_contains: ["171"]
+    tags: ["web"]
+
+  - case_id: "web_003"
+    question: "When was the Engineering College, Chittagong established?"
+    answerable: true
+    relevant_doc_ids: ["ce9f3a774476f64e"]
+    expected_answer_contains: ["1968"]
+    tags: ["web"]
+
+  - case_id: "web_004"
+    question: "How many seats are there in Computer Science & Engineering?"
+    answerable: true
+    relevant_doc_ids: ["63cd2437da6f2932"]
+    expected_answer_contains: ["130"]
+    tags: ["web"]
+
+  - case_id: "web_005"
+    question: "How many seats does Biomedical Engineering have for admission?"
+    answerable: true
+    relevant_doc_ids: ["63cd2437da6f2932"]
+    expected_answer_contains: ["30"]
+    tags: ["web"]
+
+  - case_id: "web_006"
+    question: "What GPA is needed in SSC for the undergraduate admission test?"
+    answerable: true
+    relevant_doc_ids: ["63cd2437da6f2932"]
+    expected_answer_contains: ["4.00"]
+    tags: ["web"]
+
+  - case_id: "web_007"
+    question: "What qualifications do I need for the admission test?"
+    answerable: true
+    relevant_doc_ids: ["63cd2437da6f2932"]
+    expected_answer_contains: ["Bangladesh"]
+    tags: ["web"]
+
+  - case_id: "web_008"
+    question: "How many credit hours are required for a PhD?"
+    answerable: true
+    relevant_doc_ids: ["116ea41ae04eee92"]
+    expected_answer_contains: ["54"]
+    tags: ["web"]
+
+  - case_id: "web_009"
+    question: "How many credits is the M.Sc. Engineering degree?"
+    answerable: true
+    relevant_doc_ids: ["116ea41ae04eee92"]
+    expected_answer_contains: ["36"]
+    tags: ["web"]
+
+  - case_id: "web_010"
+    question: "How many credit hours must a full time MSc student register per semester?"
+    answerable: true
+    relevant_doc_ids: ["116ea41ae04eee92"]
+    expected_answer_contains: ["12 credit"]
+    tags: ["web"]
+
+  - case_id: "web_011"
+    question: "Which postgraduate degrees does the Mathematics department offer?"
+    answerable: true
+    relevant_doc_ids: ["116ea41ae04eee92"]
+    expected_answer_contains: ["M.Phil"]
+    tags: ["web"]
+
+  - case_id: "web_012"
+    question: "Is foreign student admission test scheduled?"
+    answerable: true
+    relevant_doc_ids: ["1df95c2e6aea8ad1"]
+    expected_answer_contains: ["no admission test"]
+    tags: ["web"]
+
+  - case_id: "web_013"
+    question: "When was the IQAC established at CUET?"
+    answerable: true
+    relevant_doc_ids: ["1a1a52dd327613b0"]
+    expected_answer_contains: ["2014"]
+    tags: ["web"]
+
+  - case_id: "web_014"
+    question: "What does the Comptroller office do?"
+    answerable: true
+    relevant_doc_ids: ["9afd8fd499dcc5d4"]
+    expected_answer_contains: ["financial"]
+    tags: ["web"]
+
+  - case_id: "web_015"
+    question: "What is the email of the security section?"
+    answerable: true
+    relevant_doc_ids: ["78e5c23393edf38d"]
+    expected_answer_contains: ["security@cuet.ac.bd"]
+    tags: ["web"]
+
+  - case_id: "web_016"
+    question: "What does the security section do?"
+    answerable: true
+    relevant_doc_ids: ["78e5c23393edf38d"]
+    expected_answer_contains: ["surveillance"]
+    tags: ["web"]
+
+  - case_id: "web_017"
+    question: "What is the CUET Career Club?"
+    answerable: true
+    relevant_doc_ids: ["69e460df420b2f6c"]
+    expected_answer_contains: ["2017"]
+    tags: ["web"]
+
+  - case_id: "web_018"
+    question: "When was the CUET Career Club established?"
+    answerable: true
+    relevant_doc_ids: ["69e460df420b2f6c"]
+    expected_answer_contains: ["2017"]
+    tags: ["web"]
+
+  - case_id: "web_019"
+    question: "What is the Water Resources and Research Organization?"
+    answerable: true
+    relevant_doc_ids: ["64d6673576136707"]
+    expected_answer_contains: ["student-led"]
+    tags: ["web"]
+
+  - case_id: "web_020"
+    question: "When is the ECCE conference?"
+    answerable: true
+    relevant_doc_ids: ["169d2859126e071e"]
+    expected_answer_contains: ["January 2027"]
+    tags: ["web"]
+
+  - case_id: "web_021"
+    question: "When is the International Conference on Integrated Urban and Regional Planning?"
+    answerable: true
+    relevant_doc_ids: ["147b9f00e7fe235f"]
+    expected_answer_contains: ["2027"]
+    tags: ["web"]
+
+  - case_id: "web_022"
+    question: "What laboratories does the Civil Engineering department have?"
+    answerable: true
+    relevant_doc_ids: ["56103b1d300e6cb9"]
+    expected_answer_contains: ["Geotechnical"]
+    tags: ["web"]
+
+  - case_id: "web_023"
+    question: "What is the total credit of MSc in Nuclear Engineering?"
+    answerable: true
+    relevant_doc_ids: ["abf594383cb2c221"]
+    expected_answer_contains: ["36"]
+    tags: ["web"]
+
+  - case_id: "web_024"
+    question: "When was the Institute of Earthquake Engineering Research established?"
+    answerable: true
+    relevant_doc_ids: ["7076e4f4881e671c"]
+    expected_answer_contains: ["1999"]
+    tags: ["web"]
+
+  - case_id: "web_025"
+    question: "What is the vision of the Physics department?"
+    answerable: true
+    relevant_doc_ids: ["84e498f889413391"]
+    expected_answer_contains: ["social, democratic"]
+    tags: ["web"]
+
+  - case_id: "web_026"
+    question: "What degree programs does IICT offer?"
+    answerable: true
+    relevant_doc_ids: ["4e7baa95630c438a"]
+    expected_answer_contains: ["Diploma"]
+    tags: ["web"]
+
+  - case_id: "web_027"
+    question: "What is the Directorate of Research and Extension responsible for?"
+    answerable: true
+    relevant_doc_ids: ["d140de5df034a514"]
+    expected_answer_contains: ["research"]
+    tags: ["web"]
+
+  - case_id: "web_028"
+    question: "What did the 137th Syndicate Meeting discuss?"
+    answerable: true
+    relevant_doc_ids: ["00234775eb19d491"]
+    expected_answer_contains: ["Matin"]
+    tags: ["web"]
+
+  - case_id: "web_029"
+    question: "Where is CUET located?"
+    answerable: true
+    relevant_doc_ids: ["6db97eb0ea606503"]
+    expected_answer_contains: ["Chattogram", "Chittagong"]
+    tags: ["web"]
+
+  - case_id: "web_030"
+    question: "What laboratories does the ETE department have?"
+    answerable: true
+    relevant_doc_ids: ["1251b6674221c91f"]
+    expected_answer_contains: ["Antenna"]
+    tags: ["web"]
+
+  - case_id: "web_031"
+    question: "Who is eligible for biomedical engineering admission?"
+    answerable: true
+    relevant_doc_ids: ["63cd2437da6f2932"]
+    expected_answer_contains: ["Biology"]
+    tags: ["web"]
+
+  - case_id: "web_032"
+    question: "What time does the library open?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_033"
+    question: "What is the wifi password?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_034"
+    question: "What is the hall seat rent?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_035"
+    question: "Does CUET have a swimming pool?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_036"
+    question: "What is the average salary of CUET graduates?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_037"
+    question: "How do I apply for a visa to Canada?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_038"
+    question: "What is the capital of France?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_039"
+    question: "Who is the president of the United States?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_040"
+    question: "What is the application fee for the MBA program?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_041"
+    question: "Does CUET offer a law degree?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_042"
+    question: "What is the dress code for convocation?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]
+
+  - case_id: "web_043"
+    question: "How many buses does CUET own?"
+    answerable: false
+    relevant_doc_ids: []
+    expected_answer_contains: []
+    tags: ["web"]

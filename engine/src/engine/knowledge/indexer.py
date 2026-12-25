@@ -31,7 +31,7 @@ from engine.contracts.documents import CleanDocument
 from engine.contracts.jsonio import read_jsonl, write_jsonl
 from engine.knowledge.chunking import ChunkConfig, chunk_documents, tokenizer_for
 from engine.knowledge.embedding import COHERE_MODEL, build_embedder
-from engine.knowledge.store import IndexMeta, build_store, save_index_meta
+from engine.knowledge.store import SPARSE_ONLY, IndexMeta, build_store, save_index_meta
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +52,14 @@ class IndexConfig:
     collection: str = ""
     recreate_collection: bool = False
     chunk: ChunkConfig = field(default_factory=ChunkConfig)
+    # dense, sparse or hybrid; empty leaves it to load_retriever. A sparse
+    # index is keyword search only: no embeddings, no vector store, no keys.
+    retrieval_mode: str = ""
+    # Keyword search matches page titles too, treats credits/credit as one word
+    # and ignores the words that only make a question.
+    english_search: bool = False
+    # Index only documents of these file types ("html", "pdf", ...). Empty: all.
+    file_types: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, payload: dict) -> "IndexConfig":
@@ -77,6 +85,9 @@ class IndexConfig:
             collection=payload.get("collection", ""),
             recreate_collection=payload.get("recreate_collection", False),
             chunk=chunk_config,
+            retrieval_mode=payload.get("retrieval_mode") or "",
+            english_search=bool(payload.get("english_search", False)),
+            file_types=list(payload.get("file_types") or []),
         )
 
 
@@ -94,6 +105,10 @@ def _default_index_id(config: IndexConfig, documents_path: str | Path) -> str:
         "chunk": asdict(config.chunk),
         "documents_path": str(Path(documents_path).resolve()),
     }
+    # Only when used, so indexes built before these settings keep their ids.
+    for key in ("retrieval_mode", "english_search", "file_types"):
+        if value := getattr(config, key):
+            fingerprint[key] = value
     payload = json.dumps(fingerprint, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
@@ -120,14 +135,24 @@ def build_index(
     """
     config = config or IndexConfig()
     documents_path = Path(documents_path)
+    if not config.site.strip():
+        raise ValueError("Index config has an empty `site`; it identifies the university")
 
     docs = list(read_jsonl(documents_path, factory=CleanDocument.from_dict))
     if not docs:
         raise ValueError(f"No documents found in {documents_path}")
+    if config.file_types:
+        docs = [doc for doc in docs if doc.file_type in config.file_types]
+        if not docs:
+            raise ValueError(f"{documents_path} has no {'/'.join(config.file_types)} documents")
 
     problems = []
     for doc in docs:
         problems.extend(f"{doc.doc_id or '<no id>'}: {p}" for p in doc.validate())
+        if doc.university_id and doc.university_id != config.site:
+            problems.append(
+                f"{doc.doc_id}: belongs to {doc.university_id!r}, not {config.site!r}"
+            )
     if problems:
         preview = "\n  ".join(problems[:10])
         raise ValueError(
@@ -137,36 +162,41 @@ def build_index(
     chunks = chunk_documents(docs, config.chunk)
     if not chunks:
         raise ValueError(f"Chunking produced zero chunks from {len(docs)} document(s)")
+    for chunk in chunks:
+        chunk.university_id = config.site
 
-    embedder = build_embedder(
-        provider=config.embedding_provider,
-        model=config.embedding_model,
-        dimensions=config.dimensions,
-    )
-    vectors = embedder.embed([chunk.text for chunk in chunks])
+    sparse_only = config.retrieval_mode == "sparse"
+    if not sparse_only:
+        embedder = build_embedder(
+            provider=config.embedding_provider,
+            model=config.embedding_model,
+            dimensions=config.dimensions,
+        )
+        vectors = embedder.embed([chunk.text for chunk in chunks])
 
     resolved_id = index_id or _default_index_id(config, documents_path)
     index_dir = Path(out_root) / "index" / config.site / resolved_id
     index_dir.mkdir(parents=True, exist_ok=True)
 
-    backend = config.backend or "numpy"
-    store = build_store(
-        backend=backend,
-        dimensions=embedder.dimensions,
-        collection=config.collection,
-        recreate=config.recreate_collection,
-        ensure=True,
-    )
-    store.add(chunks, vectors)
-    store.save(index_dir)
+    backend = SPARSE_ONLY if sparse_only else config.backend or "numpy"
+    if not sparse_only:
+        store = build_store(
+            backend=backend,
+            dimensions=embedder.dimensions,
+            collection=config.collection,
+            recreate=config.recreate_collection,
+            ensure=True,
+        )
+        store.add(chunks, vectors)
+        store.save(index_dir)
     # Keep the chunk text beside the index so sparse/hybrid retrieval can use it.
     write_jsonl(index_dir / "chunks.jsonl", chunks)
 
     meta = IndexMeta(
         index_id=resolved_id,
         site=config.site,
-        embedder=embedder.name,
-        dimensions=embedder.dimensions,
+        embedder="" if sparse_only else embedder.name,
+        dimensions=0 if sparse_only else embedder.dimensions,
         chunk_count=len(chunks),
         doc_count=len(docs),
         built_at=datetime.now(timezone.utc).isoformat(),
@@ -178,13 +208,12 @@ def build_index(
     save_index_meta(index_dir, meta)
 
     log.info(
-        "built index %s (%s): %d document(s) -> %d chunk(s), embedder=%s/%s, backend=%s",
+        "built index %s (%s): %d document(s) -> %d chunk(s), embedder=%s, backend=%s",
         resolved_id,
         config.site,
         len(docs),
         len(chunks),
-        config.embedding_provider,
-        embedder.name,
+        meta.embedder or "none",
         backend,
     )
     return index_dir

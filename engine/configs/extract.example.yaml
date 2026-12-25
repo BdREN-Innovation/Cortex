@@ -12,8 +12,10 @@
 # The keys below are a starting shape, not a fixed schema. Add, rename or drop
 # them as your design needs — just keep this file and ExtractConfig in step.
 
-# Names one of the parsers you register in knowledge/parsers.py.
-# Which parsers exist, and what they use, is your decision — see that file.
+# How PDF and Office files are read.
+#   ""        the built-in readers, with Tesseract for scans
+#   "docling" docling-serve for digital files, the local OCR model for scanned
+#             pages. Needs DOCLING_URL and OCR_URL in engine/.env
 parser: ""
 
 # Below this, a page is navigation rather than content. There is no correct
