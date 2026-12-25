@@ -387,6 +387,7 @@ def _from_document(doc: CleanDocument, pages: dict) -> dict:
         "section_path": doc.section_path,
         "file_type": doc.file_type,
         "page_type": doc.page_type,
+        "published": str(doc.meta.get("published") or ""),
         "meta": {**meta, **pages},
     }
 

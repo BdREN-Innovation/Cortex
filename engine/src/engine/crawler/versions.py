@@ -363,20 +363,15 @@ def known_addresses(site_dir: Path, exclude_run_id: str = "") -> set[str]:
         if run_dir.name == exclude_run_id:
             continue
 
+        kind = _kind(run_dir)
         for url, record in _captures(run_dir):
             known.add(url)
-            base = str(record.get("url") or url)
-            for link in [*(record.get("links") or []), *(record.get("document_links") or [])]:
-                try:
-                    known.add(canonicalize(urljoin(base, link)))
-                except ValueError:
-                    continue
+            # Nothing on an old item's page was followed, and its sidebar may
+            # link to the newest notice.
+            if kind != "past":
+                known |= linked_from(url, record)
 
-        try:
-            manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            manifest = {}
-        retry = _WORTH_RETRYING_QUICK if manifest.get("kind") == "quick" else _WORTH_RETRYING
+        retry = _WORTH_RETRYING_QUICK if kind == "quick" else _WORTH_RETRYING
 
         for skip in _skipped(run_dir):
             try:
@@ -407,6 +402,96 @@ def known_dates(site_dir: Path, exclude_run_id: str = "") -> dict[str, str]:
                     continue
 
     return dates
+
+
+# An item that could not be fetched for a question is not asked for again before this.
+ASK_AGAIN = timedelta(days=1)
+
+
+def left_out(site_dir: Path) -> dict[str, dict]:
+    """Items that crawls left out for their age, by canonical address: the skip record.
+
+    Added to it: `labels`, all that pages have ever called it; `tried`, whether
+    asking for it again is no use; `not_before`, when it may be asked for next if it
+    failed. Items that the site no longer has are not returned.
+    """
+
+    old: dict[str, dict] = {}
+    tried: set[str] = set()
+    failed: dict[str, datetime] = {}
+    missing: dict[str, datetime] = {}
+    gone: set[str] = set()
+
+    for run_dir in _runs(site_dir):
+        started, by_itself = _started(run_dir), _kind(run_dir) == "past"
+        for skip in _skipped(run_dir):
+            try:
+                url = canonicalize(str(skip.get("url") or ""))
+            except ValueError:
+                continue
+            reason = skip.get("reason")
+            if reason == skips.TOO_OLD:
+                before = old.get(url, {})
+                labels = [*before.get("labels", []), *(skip.get("labels") or [])]
+                # A later mention may say less: a menu, or the sitemap.
+                old[url] = {
+                    **skip,
+                    "title": skip.get("title") or before.get("title") or "",
+                    "published": skip.get("published") or before.get("published") or "",
+                    "labels": list(dict.fromkeys(labels)),
+                }
+                continue
+            if reason in _NEVER_ASKED:
+                continue
+            if by_itself and started:
+                failed[url] = started
+            if reason == skips.MOVED:
+                gone.add(url)  # what is there now was captured under its own address
+            elif _says_gone(skip):
+                # As in removals(): once may be a passing fault.
+                if started and started - missing.setdefault(url, started) >= REMOVAL_GAP:
+                    gone.add(url)
+            elif reason not in _WORTH_RETRYING:
+                tried.add(url)
+        for url, record in _captures(run_dir):
+            for address in (url, _fetched_from(url, record)):
+                tried.add(address)
+                gone.discard(address)
+                missing.pop(address, None)
+
+    return {
+        url: {
+            **skip,
+            "tried": url in tried,
+            "not_before": (failed[url] + ASK_AGAIN).isoformat() if url in failed else "",
+        }
+        for url, skip in old.items()
+        if url not in gone
+    }
+
+
+def linked_from(url: str, record: dict, files_only: bool = False) -> set[str]:
+    """The canonical address of everything a captured page links to."""
+
+    base = str(record.get("url") or url)
+    links = [] if files_only else record.get("links") or []
+    found = set()
+    for link in [*links, *(record.get("document_links") or [])]:
+        try:
+            found.add(canonicalize(urljoin(base, link)))
+        except ValueError:
+            continue
+    return found
+
+
+def _kind(run_dir: Path) -> str:
+    """full, quick, or past: a few old items fetched by themselves."""
+
+    try:
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        return str(manifest.get("kind") or "")
+    except (OSError, ValueError):
+        return ""
 
 
 def save(path: Path, content: bytes, unchanged_copy: Path | None) -> bytes:

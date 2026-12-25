@@ -236,6 +236,8 @@ class Chunk:
     # Copied from the document, so a search can filter on them.
     file_type: str = ""
     page_type: str = ""
+    # When it was posted, as 2026-12-05. Only for notices, news and events.
+    published: str = ""
 
     @classmethod
     def from_dict(cls, payload: dict) -> "Chunk":

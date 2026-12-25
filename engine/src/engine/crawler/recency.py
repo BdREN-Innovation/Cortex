@@ -239,6 +239,10 @@ def page_number(url: str) -> tuple[str, int | None]:
     return name, number[0] if number else None
 
 
+# The most of a list entry that is kept as its title.
+MAX_TITLE = 300
+
+
 # ── where a date may be found ──────────────────────────────────────────────
 def address_date(url: str, today: date) -> date | None:
     """The date in an address: /2026/11/, or a time that a system named the file by."""
@@ -310,6 +314,20 @@ def _in_pieces(item: Tag) -> list[date]:
 def link_dates(soup: BeautifulSoup, base_url: str) -> dict[str, date]:
     """The date that a page shows beside each of its links."""
 
+    return read_links(soup, base_url)[0]
+
+
+def _shorten(text: str) -> str:
+    return " ".join(text.split())[:MAX_TITLE]
+
+
+def read_links(soup: BeautifulSoup, base_url: str) -> tuple[dict[str, date], dict[str, str]]:
+    """What a page shows about each of its links: (its date, its title).
+
+    The title is all the text of the list entry, since the link itself often just
+    says "View".
+    """
+
     links = [(tag, url) for tag in soup.find_all("a", href=True) if (url := _target(tag, base_url))]
     # How many different addresses each element holds, for the elements around links.
     held: dict[int, set[str]] = {}
@@ -318,6 +336,7 @@ def link_dates(soup: BeautifulSoup, base_url: str) -> dict[str, date]:
             held.setdefault(id(parent), set()).add(url)
 
     found: dict[str, date] = {}
+    titles: dict[str, str] = {}
     alone: dict[int, tuple[Tag, list[tuple[Tag, str]]]] = {}
 
     for tag, url in links:
@@ -327,6 +346,9 @@ def link_dates(soup: BeautifulSoup, base_url: str) -> dict[str, date]:
             if parent.name in ("body", "html", "[document]") or len(held[id(parent)]) > 1:
                 break
             item = parent
+        title = _shorten(item.get_text(" "))
+        if len(title) > len(titles.get(url, "")):
+            titles[url] = title
         posted = _dates_of(item)
         if posted:
             found[url] = max(posted, found.get(url, posted))
@@ -338,7 +360,7 @@ def link_dates(soup: BeautifulSoup, base_url: str) -> dict[str, date]:
             for url, posted in _paired(parent, items).items():
                 found.setdefault(url, posted)
 
-    return found
+    return found, titles
 
 
 def _paired(parent: Tag, items: list[tuple[Tag, str]]) -> dict[str, date]:

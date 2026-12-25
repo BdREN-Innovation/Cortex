@@ -71,6 +71,10 @@ class Skip:
     depth: int | None = None
     # When it was posted, for one that is too old.
     published: str = ""
+    # What the page that links to it calls it.
+    title: str = ""
+    # Everything any page has called it.
+    labels: list[str] = field(default_factory=list)
     # Links found on a page that was not kept, so its menu is still followed.
     # For the crawl only; not written to the record.
     links: list[str] = field(default_factory=list, repr=False)

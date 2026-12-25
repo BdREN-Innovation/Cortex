@@ -21,6 +21,8 @@ class RetrievedChunk:
     title: str = ""
     section_path: list[str] = field(default_factory=list)
     university_id: str = ""
+    # When it was posted, as 2026-12-05. Empty for what has no date.
+    published: str = ""
 
 
 @runtime_checkable

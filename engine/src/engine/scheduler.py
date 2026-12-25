@@ -344,6 +344,27 @@ def _index(
     job.run_id, job.pages, job.summary = update.generation, update.documents, update.summary
 
 
+def fetch_past(site: Site, wanted: dict[str, str], data_root: str | Path) -> bool:
+    """Capture older items that crawls left out, and index them. True if any came.
+
+    `wanted` maps each address to the page that links to it. They go through the
+    same reading and the same checks for private text as everything else.
+    """
+
+    try:
+        with Store(data_root).lock(site.name):
+            run_dir = crawl(site.config, out_root=data_root, only=wanted)
+        # Even if nothing came, so that the list says when to ask again.
+        job = run(site, "index", data_root)
+    except Busy:
+        log.warning("%s has a job running, so nothing older was fetched", site.name)
+        return False
+    except Exception as exc:
+        log.warning("%s: could not fetch %s: %s", site.name, ", ".join(wanted), exc)
+        return False
+    return not job.error and (run_dir / "pages.jsonl").stat().st_size > 0
+
+
 def run(
     site: Site,
     kind: str,
@@ -459,6 +480,10 @@ def watch(
                         _stop(crawl_.process)
                         job = store.get(name, crawl_.kind)
                         job.error = "took too long and was stopped"
+                        if job.started < crawl_.started:
+                            # Stopped before it could record that it had begun.
+                            job.started = crawl_.started
+                            job.failures += 1
                         store.put(name, crawl_.kind, job)
                     del running[name]
                     job = store.get(name, crawl_.kind)

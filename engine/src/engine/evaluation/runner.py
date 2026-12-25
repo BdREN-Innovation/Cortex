@@ -33,7 +33,8 @@ from engine.evaluation.metrics.answer import (
     refusal_correct,
 )
 from engine.evaluation.metrics.retrieval import mrr, ndcg_at_k, recall_at_k
-from engine.knowledge.rag import RagConfig, answer as generate_answer
+from engine.knowledge.rag import RagConfig
+from engine.knowledge.recent_first import answer_recent_first
 
 # A case "passes" when the system got the right documents, said something
 # correct about them (or correctly refused), and did not hallucinate a
@@ -101,15 +102,17 @@ def _cited_doc_ids(answer) -> list[str]:
 
 
 class _RecordingRetriever:
-    """Wraps a retriever and remembers what it returned for the last query."""
+    """Wraps a retriever and remembers what it returned. One question may be
+    searched for more than once, so the answer says in which order it counts."""
 
     def __init__(self, inner):
         self._inner = inner
-        self.last = []
+        self.seen = {}
 
     def retrieve(self, query, top_k=5):
-        self.last = list(self._inner.retrieve(query, top_k=top_k))
-        return self.last
+        chunks = list(self._inner.retrieve(query, top_k=top_k))
+        self.seen.update((chunk.chunk_id, chunk) for chunk in chunks)
+        return chunks
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -124,11 +127,13 @@ def score_case(case: EvalCase, retriever: Retriever, config: EvalConfig | None =
     start = time.monotonic()
     try:
         recorder = _RecordingRetriever(retriever)
-        result_answer = generate_answer(case.question, recorder, config.rag)
+        result_answer = answer_recent_first(case.question, recorder, config.rag)
         latency_ms = int((time.monotonic() - start) * 1000)
 
         # What the retriever actually returned, not what the answer cited.
-        retrieved_chunks = recorder.last[: config.top_k]
+        retrieved_chunks = [
+            recorder.seen[id] for id in result_answer.retrieved_chunk_ids if id in recorder.seen
+        ][: config.top_k]
         retrieved_doc_ids = list(dict.fromkeys(c.doc_id for c in retrieved_chunks))
         cited_doc_ids = _cited_doc_ids(result_answer)
 

@@ -15,6 +15,7 @@ from engine.contracts.jsonio import read_jsonl
 from engine.contracts.retrieval import RetrievedChunk
 from engine.knowledge.embedding import Embedder, build_embedder
 from engine.knowledge.store import SPARSE_ONLY, NumpyStore, QdrantStore, load_index_meta
+from engine.knowledge.period import current as current_period
 from engine.knowledge.words import QUESTION_WORDS, stem
 
 
@@ -85,6 +86,7 @@ def _to_retrieved(chunk: Chunk, score: float) -> RetrievedChunk:
         title=chunk.title,
         section_path=list(chunk.section_path),
         university_id=chunk.university_id,
+        published=chunk.published,
     )
 
 
@@ -126,6 +128,7 @@ class DenseRetriever:
         results = self.store.search(
             vector,
             top_k,
+            period=current_period(),
         )
         results = _only_university(
             results,
@@ -298,6 +301,14 @@ class SparseRetriever:
                     / denominator
                 )
 
+        period = current_period()
+        if period is not None:
+            scores = {
+                doc_idx: score
+                for doc_idx, score in scores.items()
+                if period.holds(self._chunks[doc_idx].published)
+            }
+
         ranked = sorted(
             scores.items(),
             key=lambda item: (
@@ -416,6 +427,7 @@ def reciprocal_rank_fusion(
             university_id=(
                 chunks_by_id[chunk_id].university_id
             ),
+            published=chunks_by_id[chunk_id].published,
         )
         for chunk_id in ordered_ids
     ]

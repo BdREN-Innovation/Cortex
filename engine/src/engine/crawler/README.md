@@ -259,7 +259,7 @@ can quietly undo.
 | Missing pages that exist | raise `max_depth`, add seeds, loosen `include_patterns` |
 | Getting rate-limited or blocked | raise `fetch.delay_seconds` |
 | A huge PDF library swamping the run | `assets.max_documents` |
-| Old notices wanted too, or a shorter window | `recent.days` (31; 0 for no limit). What it left out is `too_old` in `skipped_pages.jsonl` and `failed_documents.jsonl` |
+| Old notices wanted too, or a shorter window | `recent.days` (31; 0 for no limit). What it left out is `too_old` in `skipped_pages.jsonl` and `failed_documents.jsonl`, with its title and date, so that a question can still find it (knowledge README, "Recent first, then past") |
 | Missing a whole section | add it to `seeds` — sitemap URLs make good seeds |
 
 **Content problems are not yours.** Cookie banners and nav menus in the

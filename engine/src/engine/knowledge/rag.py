@@ -52,6 +52,9 @@ class RagConfig:
     min_score: float = 0.0
     max_context_chars: int = 8000
     temperature: float = 0.0
+    # Notices, news and events older than this are searched only when nothing
+    # newer gives an answer. 0 searches everything at once.
+    recent_days: int = 31
     # Share of the question's own words a passage must contain, 0 to 1. Keyword
     # scores have no fixed scale, so min_score cannot tell a passage about the
     # question from one that shares a single rare word with it.
@@ -114,6 +117,7 @@ class RagConfig:
                     0.0,
                 )
             ),
+            recent_days=int(payload.get("recent_days", 31)),
         )
 
 
@@ -165,6 +169,8 @@ def build_context(
             or chunk.canonical_url
             or chunk.chunk_id
         )
+        if chunk.published:
+            label += f" (posted {chunk.published})"
 
         block = (
             f"[{number}] {label}\n"
@@ -486,6 +492,7 @@ def _citation_from_chunk(
             chunk.section_path
         ),
         quote=quote,
+        published=chunk.published,
     )
 
 

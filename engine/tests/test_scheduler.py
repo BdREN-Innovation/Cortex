@@ -607,3 +607,46 @@ def test_an_address_that_never_worked_does_not_keep_a_deleted_page(tmp_path):
     run(5, [home], skipped)
     run(6, [home], skipped)
     assert versions.removals(tmp_path) == (set(), set())
+
+
+def test_ask_fetches_an_old_notice_once_and_only_when_it_may(
+    indexed, uni, data, monkeypatch, capsys
+):
+    from engine.knowledge import rag
+
+    # The list names the notice; only the notice says where.
+    monkeypatch.setattr(
+        rag, "_generate",
+        lambda *, context, **_: ("Room 12 [1]." if "room 12" in context else rag.REFUSAL_TEXT, {}),
+    )
+    uni.put("/notice/7", "Collect the convocation gown from room 12.")
+    row = "<table><tr><td>Convocation gown</td><td>2020-03-01</td>"
+    row += "<td><a href='/notice/7'>View</a></td></tr></table></body>"
+    uni.pages["/notice"] = uni.pages["/notice"].replace("</body>", row)
+    sites = ["--sites", str(indexed)]
+    for kind in ("full", "index"):
+        assert main(["--data-root", str(data), "refresh", "uni", "--kind", kind, *sites]) == 0
+    assert "/notice/7" not in uni.asked
+
+    def ask(*more):
+        capsys.readouterr()
+        command = ["ask", "Where is the convocation gown?", "--index", str(data / "index/uni/live")]
+        command += ["--provider", "openai-compatible", "--model", "m", *sites, *more]
+        assert main(["--data-root", str(data), *command]) == 0
+        return capsys.readouterr().out
+
+    out = ask("--no-fetch")
+    assert "Older items that may help" in out and "2020-03-01  Convocation gown" in out
+    with Store(data).lock("uni"):
+        assert "Older items that may help" in ask()  # busy, so it is left for later
+    assert "/notice/7" not in uni.asked
+
+    good = indexed.read_text()
+    indexed.write_text(good + "  - nonsense: 1\n")
+    assert "Older items that may help" in ask()  # a broken site list stops no answer
+    indexed.write_text(good)
+
+    out = ask()
+    assert "Room 12 [1]." in out and "(posted 2020-03-01)" in out and "an older item" in out
+    assert uni.asked.count("/notice/7") == 1
+    assert "Room 12 [1]." in ask() and uni.asked.count("/notice/7") == 1

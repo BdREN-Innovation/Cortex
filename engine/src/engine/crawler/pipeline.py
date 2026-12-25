@@ -24,7 +24,7 @@ import logging
 import mimetypes
 import re
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -355,6 +355,8 @@ def _document_content_type(header: str, url: str) -> str:
 RECHECK_SHARE = 5
 # How many addresses already judged removed a crawl tries again, in case they are back.
 RECHECK_REMOVED = 50
+# The most files taken for each item that is asked for by itself.
+FILES_PER_ITEM = 5
 
 
 def _to_recheck(
@@ -488,19 +490,21 @@ def _why_old(day: date | None, stated: str) -> str:
     return "a further page of a list that is already too old"
 
 
-def _day(
-    ages: AgeLimit, key: str, url: str = "", *, listed_on: str = "", is_file: bool = False
-) -> str:
-    """When an item was posted, for its record. Empty for a page that is not one."""
+def _stamp_day(meta: dict, ages: AgeLimit, dated: bool, addresses: list[str]) -> None:
+    """Record when an item was posted: the latest day known for any of its addresses.
 
-    url = url or key
-    sections = ages.sections
-    if is_file:
-        dated = sections.covers(url) or (bool(listed_on) and sections.covers(listed_on))
-    else:
-        dated = sections.is_item(url)
-    day = ages.published(key, url) if dated else None
-    return day.isoformat() if day else ""
+    `dated` tells an item whose day is not known yet, which a later crawl may
+    find out, from a page or file that has none, such as a fee table.
+    """
+
+    days = []
+    for url in addresses if dated else []:
+        try:
+            days.append(ages.published(canonicalize(url), url))
+        except ValueError:
+            continue
+    day = max(filter(None, days), default=None)
+    meta.update(dated=dated, published=day.isoformat() if day else "")
 
 
 async def crawl_async(
@@ -508,14 +512,30 @@ async def crawl_async(
     out_root: str | Path = "data",
     run_id: str | None = None,
     quick: bool = False,
+    only: dict[str, str] | None = None,
 ) -> Path:
     """Capture one site asynchronously and write its crawl artifacts.
 
     With `quick`, only the seeds are visited, plus links on them that no earlier
     crawl has seen.
+
+    With `only`, nothing but those pages and files is captured, however old, and
+    the files that such a page links to. It maps each address to the page that
+    links to it.
     """
 
-    if not config.seeds:
+    if only is not None:
+        config = replace(
+            config,
+            seeds=[url for url in only if not is_document_url(url)],
+            max_depth=0,
+            max_pages=len(only),
+            sitemap=SitemapPolicy(enabled=False),
+            recent=RecentPolicy(days=0, sections=config.recent.sections),
+            assets=replace(config.assets, max_documents=len(only) * FILES_PER_ITEM),
+        )
+
+    if not config.seeds and not only:
         raise ValueError(
             "Crawl configuration has no seeds"
         )
@@ -573,6 +593,8 @@ async def crawl_async(
     recheck_pages, recheck_files = _to_recheck(
         previous_versions, suspected, removed, checked, quick
     )
+    if only is not None:
+        recheck_pages, recheck_files = [], []
     ages = AgeLimit(config.recent, _utcnow().date())
     for url, day in versions.known_dates(run_dir.parent, exclude_run_id=run_id).items():
         ages.saw(url, parse_day(day))
@@ -580,6 +602,14 @@ async def crawl_async(
         # Only files: an old page may be a list, which has new items all the time.
         if version.is_file:
             ages.existed(url, parse_day(version.first_seen))
+    if only is not None:
+        # Their menus link to files of the site at large, which are not wanted. What
+        # only a list of notices has linked may well be an item's attachment.
+        known = set(previous_versions)
+        for _run, page_url, record in versions.all_captures(run_dir.parent):
+            if not ages.sections.covers(page_url):
+                known |= versions.linked_from(page_url, record, files_only=True)
+        known -= {canonicalize(url) for url in only}
 
     # What a check has cast doubt on is asked for again, however old it is.
     doubted = suspected | removed
@@ -633,6 +663,8 @@ async def crawl_async(
     # Links left alone for their age, by canonical URL.
     aged: dict[str, Skip] = {}
     aged_files: dict[str, Skip] = {}
+    # What pages call the items they link to, by canonical URL.
+    titles: dict[str, list[str]] = {}
     # Doubted items that this crawl asked for in spite of their age.
     asked_again: set[str] = set()
 
@@ -765,9 +797,12 @@ async def crawl_async(
             turned_away: dict[str, tuple[str, CrawledPage, Skip]] = {}
 
             async def keep_file(
-                document_url: str, document_key: str, parent: CrawledPage
+                document_url: str, document_key: str, parent: CrawledPage, posted: str = ""
             ) -> None:
-                """Download one file and record what came of it."""
+                """Download one file and record what came of it.
+
+                `posted` is the day an earlier crawl gave it, if this one finds none.
+                """
                 nonlocal documents_saved
                 earlier = previous_versions.get(document_key)
 
@@ -803,9 +838,18 @@ async def crawl_async(
                     return
 
                 documents_saved += 1
-                outcome.meta["published"] = _day(
-                    ages, document_key, document_url, listed_on=parent.url, is_file=True
+                linked_on = [url for url in (parent.url, parent.canonical_url) if url]
+                _stamp_day(
+                    outcome.meta, ages,
+                    any(ages.sections.covers(url) for url in [document_url, *linked_on]),
+                    [document_key, document_url],
                 )
+                if outcome.meta["dated"] and not outcome.meta["published"]:
+                    # What is attached to a notice is as old as the notice.
+                    on_items = [url for url in linked_on if ages.sections.is_item(url)]
+                    _stamp_day(outcome.meta, ages, True, on_items)
+                if posted and not outcome.meta["published"]:
+                    outcome.meta.update(dated=True, published=posted)
                 file_status = versions.stamp(
                     outcome.meta,
                     outcome.meta["content_sha256"],
@@ -819,6 +863,16 @@ async def crawl_async(
                 # that linked the file.
                 pages.append(outcome)
                 log.info("Saved document %s -> %s", document_url, outcome.content_path)
+
+            for url, parent_url in (only or {}).items():
+                if is_document_url(url) and rules.in_scope(url, 0):
+                    documents_seen.add(canonicalize(url))
+                    # Only its address and depth are used, to describe the file.
+                    parent = CrawledPage(
+                        page_id="", url=parent_url, canonical_url=parent_url, status=0,
+                        content_type="", content_path="", fetched_at="",
+                    )
+                    await keep_file(url, canonicalize(url), parent)
 
             # Earlier pages whose own address was just asked for. If that did not
             # bring them back, the address they were once found at is asked too.
@@ -972,7 +1026,7 @@ async def crawl_async(
                             skip_page(
                                 batch_url,
                                 depth,
-                                skips.MOVED if earlier_urls else scope_reason,
+                                skips.MOVED if earlier_urls or only is not None else scope_reason,
                                 f"redirected to {raw_page.url}",
                             )
                             continue
@@ -1059,7 +1113,9 @@ async def crawl_async(
 
                             continue
 
-                    moved = raw_page.url != batch_url and bool(earlier_urls - {canonical_url})
+                    moved = raw_page.url != batch_url and (
+                        bool(earlier_urls - {canonical_url}) or only is not None
+                    )
 
                     if moved:
                         skip_page(
@@ -1109,6 +1165,14 @@ async def crawl_async(
 
                         continue
 
+                    for link, title in discovered.link_titles.items():
+                        try:
+                            key = canonicalize(link)
+                        except ValueError:
+                            continue
+                        if title not in titles.setdefault(key, []):
+                            titles[key].append(title)
+
                     for link, day in discovered.link_dates.items():
                         try:
                             ages.saw(canonicalize(link), parse_day(day))
@@ -1126,7 +1190,12 @@ async def crawl_async(
 
                     # Its own date is only known now. An item captured before
                     # stays: this visit was to see whether it is still there.
-                    if ages.sections.is_item(canonical_url):
+                    is_item = ages.sections.is_item(canonical_url) or (
+                        # Its canonical tag may name it as an ordinary page.
+                        ages.sections.is_item(raw_page.url)
+                        and not ages.sections.covers(canonical_url)
+                    )
+                    if is_item:
                         # A list may link it by another address than its own.
                         names = {batch_url, canonicalize(raw_page.url), canonical_url}
                         stated = [day for name in names if (day := ages.published(name, name))]
@@ -1267,10 +1336,13 @@ async def crawl_async(
                             ),
 
                             "content_sha256": hashlib.sha256(saved).hexdigest(),
-                            "published": _day(ages, canonical_url, is_file=False),
                             "heading": discovered.heading,
                             "document_labels": discovered.document_labels,
                         },
+                    )
+
+                    _stamp_day(
+                        page_record.meta, ages, is_item, [canonical_url, raw_page.url, batch_url]
                     )
 
                     change_status = versions.stamp(
@@ -1432,7 +1504,8 @@ async def crawl_async(
                             "depth": max(0, int(version.record.get("depth") or 0) - 1),
                         }
                     )
-                    await keep_file(version.url, document_key, parent)
+                    posted = str((version.record.get("meta") or {}).get("published") or "")
+                    await keep_file(version.url, document_key, parent, posted)
 
             # Earlier files get their share, then linked files that were turned
             # away for it, then earlier files again with whatever is left.
@@ -1460,6 +1533,19 @@ async def crawl_async(
         log.exception(
             "Unexpected crawler error"
         )
+
+    # Some items were captured before the list that shows their date was read.
+    # Files last: an attachment takes the date of its notice.
+    for page in sorted(pages, key=lambda page: page.meta.get("source") == "document"):
+        if page.meta["dated"] and not page.meta["published"]:
+            _stamp_day(page.meta, ages, True, [page.canonical_url, page.url])
+            if not page.meta["published"] and ages.sections.is_item(page.parent_url):
+                _stamp_day(page.meta, ages, True, [page.parent_url])
+
+    for key, skip in [*aged.items(), *aged_files.items()]:
+        skip.labels = titles.get(key, [])
+        # The link itself often just says "View", so the longest.
+        skip.title = max(skip.labels, key=len, default="")
 
     # What the frontier turned away, then whatever was still queued at the end.
     skipped_pages.extend(frontier.skipped())
@@ -1585,7 +1671,7 @@ async def crawl_async(
                 "assets_saved": (
                     manifest.assets_saved
                 ),
-                "kind": "quick" if quick else "full",
+                "kind": "past" if only is not None else "quick" if quick else "full",
                 "changes": {
                     "pages": {
                         "new": pages_new,
@@ -1640,6 +1726,7 @@ def crawl(
     out_root: str | Path = "data",
     run_id: str | None = None,
     quick: bool = False,
+    only: dict[str, str] | None = None,
 ) -> Path:
     """Synchronous CLI-compatible wrapper around the async crawler."""
 
@@ -1649,6 +1736,7 @@ def crawl(
             out_root=out_root,
             run_id=run_id,
             quick=quick,
+            only=only,
         )
     )
 

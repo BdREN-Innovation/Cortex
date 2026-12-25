@@ -184,10 +184,40 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def _past_fetcher(args: argparse.Namespace, name: str):
+    """How to fetch older items for a question, if this site may be crawled from here."""
+    from engine.knowledge.recent_first import Listed
+    from engine.knowledge.retriever import load_retriever
+    from engine.scheduler import fetch_past, load_sites
+
+    live = Path(args.data_root) / "index" / name / "live"
+    if args.no_fetch or not Path(args.sites).is_file():
+        return None
+    if Path(args.index).resolve() != live.resolve():
+        return None
+    try:
+        site = load_sites(args.sites).get(name)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, yaml.YAMLError) as exc:
+        print(f"older items cannot be fetched, {args.sites}: {exc}", file=sys.stderr)
+        return None
+    if not site or not site.enabled or not site.index:
+        return None
+
+    def fetch(items):
+        wanted = {item.meta["url"]: item.meta["parent_url"] for item in items}
+        print(f"Fetching {len(wanted)} older item(s) from the site...", file=sys.stderr)
+        came = fetch_past(site, wanted, args.data_root)
+        # The list anew either way: an item may have turned out to be private.
+        return load_retriever(args.index) if came else None, Listed.beside(args.index, name)
+
+    return fetch
+
+
 # ── ask ────────────────────────────────────────────────────────────────────
 def cmd_ask(args: argparse.Namespace) -> int:
     from engine.knowledge.graph_answers import GraphAnswers
-    from engine.knowledge.rag import RagConfig, answer
+    from engine.knowledge.rag import RagConfig
+    from engine.knowledge.recent_first import Listed, answer_recent_first
     from engine.knowledge.retriever import load_retriever
 
     if not args.index and not args.graph:
@@ -200,7 +230,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     retriever = load_retriever(args.index) if args.index else None
     graph = GraphAnswers.open(args.graph) if args.graph else None
-    result = answer(args.question, retriever, RagConfig.from_dict(payload), graph=graph)
+    listed = Listed.beside(args.index, retriever.university_id) if retriever else None
+    result = answer_recent_first(
+        args.question,
+        retriever,
+        RagConfig.from_dict(payload),
+        graph=graph,
+        listed=listed,
+        fetch=_past_fetcher(args, retriever.university_id) if listed else None,
+    )
 
     print(f"\n{result.text}\n")
     if result.citations:
@@ -208,7 +246,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
         for position, citation in enumerate(result.citations, start=1):
             where = " > ".join(citation.section_path) if citation.section_path else citation.title
             print(f"  [{position}] {where or citation.canonical_url}")
-            print(f"      {citation.canonical_url}")
+            posted = f"  (posted {citation.published})" if citation.published else ""
+            print(f"      {citation.canonical_url}{posted}")
+    if result.from_past:
+        print("\nThis comes from an older item, not from the latest ones.")
+    if result.related:
+        print("Older items that may help, not in the knowledge base:")
+        for item in result.related:
+            print(f"  {item.published or 'no date':<10}  {item.title}")
+            print(f"      {item.canonical_url}")
     found = f"{len(result.retrieved_chunk_ids)} chunks retrieved"
     print(f"\n({result.latency_ms} ms, {'from the graph' if result.provider == 'graph' else found})")
     return 0
@@ -335,6 +381,10 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question")
     ask.add_argument("--index", help="path to an index directory")
     ask.add_argument("--graph", help="a graph.sqlite, for people and department questions")
+    ask.add_argument("--sites", default="configs/sites.yaml", help="the site list")
+    ask.add_argument(
+        "--no-fetch", action="store_true", help="do not download older items a question needs"
+    )
     ask.add_argument("--config", help="configs/eval.<site>.yaml, for the rag settings")
     ask.add_argument("--provider", help="generation provider, overrides the config")
     ask.add_argument("--model", help="overrides the config")

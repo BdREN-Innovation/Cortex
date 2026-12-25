@@ -51,6 +51,7 @@ import numpy as np
 
 from engine.contracts.documents import Chunk
 from engine.contracts.jsonio import read_jsonl, write_jsonl, read_json, write_json
+from engine.knowledge.period import Period
 
 log = logging.getLogger(__name__)
 
@@ -60,12 +61,18 @@ class VectorStore(Protocol):
     why changing backend changes nothing in the retriever."""
 
     def add(self, chunks: list[Chunk], vectors: np.ndarray) -> None: ...
-    def search(self, query: np.ndarray, top_k: int) -> list[tuple[Chunk, float]]: ...
+
+    def search(
+        self, query: np.ndarray, top_k: int, period: Period | None = None
+    ) -> list[tuple[Chunk, float]]: ...
+
     def save(self, path: str | Path) -> None: ...
 
 
 # The `backend` of an index that holds chunks for keyword search and no vectors.
 SPARSE_ONLY = "none"
+# Beside a live index: the older items that were never downloaded.
+LISTED = "listed.jsonl"
 
 
 @dataclass
@@ -175,18 +182,24 @@ class NumpyStore:
             self._chunks[chunk.chunk_id] = chunk
             self._vectors[chunk.chunk_id] = np.asarray(vector, dtype=np.float32)
 
-    def search(self, query: np.ndarray, top_k: int) -> list[tuple[Chunk, float]]:
-        if not self._ids:
+    def search(
+        self, query: np.ndarray, top_k: int, period: Period | None = None
+    ) -> list[tuple[Chunk, float]]:
+        ids = [
+            cid for cid in self._ids
+            if period is None or period.holds(self._chunks[cid].published)
+        ]
+        if not ids:
             return []
         query = np.asarray(query, dtype=np.float32).reshape(-1)
         norm = np.linalg.norm(query)
         if norm > 0:
             query = query / norm  # defensive: the caller should already normalise
-        matrix = np.stack([self._vectors[cid] for cid in self._ids])
+        matrix = np.stack([self._vectors[cid] for cid in ids])
         scores = matrix @ query
-        top_k = max(0, min(top_k, len(self._ids)))
+        top_k = max(0, min(top_k, len(ids)))
         order = np.argsort(-scores)[:top_k]
-        return [(self._chunks[self._ids[i]], float(scores[i])) for i in order]
+        return [(self._chunks[ids[i]], float(scores[i])) for i in order]
 
     def save(self, path: str | Path) -> None:
         path = Path(path)
@@ -291,6 +304,15 @@ class QdrantStore:
             raise ValueError(
                 f"Qdrant collection {collection!r} does not exist yet — build the index first"
             )
+        self._dated: bool | None = None
+        if ensure:
+            # Qdrant Cloud refuses to filter on a field that has no index.
+            self._client.create_payload_index(
+                collection_name=collection,
+                field_name="published",
+                field_schema=qmodels.PayloadSchemaType.DATETIME,
+                wait=True,
+            )
 
     def add(self, chunks: list[Chunk], vectors: np.ndarray) -> None:
         _validate_add(chunks, vectors, self.dimensions)
@@ -332,12 +354,34 @@ class QdrantStore:
                 wait=True,
             )
 
-    def search(self, query: np.ndarray, top_k: int) -> list[tuple[Chunk, float]]:
+    def _has_dates(self) -> bool:
+        """False for a collection filled before passages had a date."""
+        if self._dated is None:
+            schema = self._client.get_collection(self.collection).payload_schema or {}
+            self._dated = "published" in schema
+        return self._dated
+
+    def _filter(self, period: Period):
+        before = self._qmodels.FieldCondition(
+            key="published",
+            range=self._qmodels.DatetimeRange(lt=f"{period.since.isoformat()}T00:00:00Z"),
+        )
+        # What has no date matches no range, so it counts as recent.
+        return self._qmodels.Filter(**{"must" if period.past else "must_not": [before]})
+
+    def search(
+        self, query: np.ndarray, top_k: int, period: Period | None = None
+    ) -> list[tuple[Chunk, float]]:
+        if period is not None and not self._has_dates():
+            if period.past:
+                return []
+            period = None
         query = np.asarray(query, dtype=np.float32).reshape(-1)
         result = self._client.query_points(
             collection_name=self.collection,
             query=query.tolist(),
             limit=top_k,
+            query_filter=self._filter(period) if period else None,
             with_payload=True,
         )
         return [(_chunk_from_payload(point.payload), float(point.score)) for point in result.points]

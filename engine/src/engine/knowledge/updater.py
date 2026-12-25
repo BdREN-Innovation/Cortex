@@ -15,6 +15,7 @@ generation beside the old one and then switches `current.json` to it:
     live/gen-<time>/         documents, chunks, vectors: the master copy
     live/cache.db            what was read and embedded, so it is not paid for twice
     live/report.json         what the last update did
+    live/listed.jsonl        items too old to be downloaded: title, date and address
     live/withheld.json       private files found so far, and those a person released
 
 Qdrant, when used, is a copy of the generation and can be refilled from it.
@@ -36,7 +37,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import numpy as np
 
@@ -45,12 +46,14 @@ from engine.contracts.jsonio import read_json, read_jsonl, write_json, write_jso
 from engine.crawler import versions
 from engine.crawler.discover import discover
 from engine.crawler.frontier import canonicalize
+from engine.crawler.recency import page_number
 from engine.knowledge import private
 from engine.knowledge.chunking import ChunkConfig, TokenizerUnavailable, chunk_document, relabel
 from engine.knowledge.documents import ExtractConfig, extract_documents
 from engine.knowledge.embedding import build_embedder
 from engine.knowledge.indexer import IndexConfig
 from engine.knowledge.store import (
+    LISTED,
     IndexMeta,
     NumpyStore,
     QdrantStore,
@@ -233,7 +236,26 @@ def _read(
     return (docs[0] if docs else None), complete
 
 
-def _finish(doc: CleanDocument, url: str, version: versions.Version, site: str) -> CleanDocument:
+def _posted(url: str, record: dict, dates: dict[str, str]) -> str:
+    """When a captured item was posted, or "" for a page or file that is not one."""
+
+    meta = record.get("meta") or {}
+    if meta.get("published") or not meta.get("dated", True):
+        return str(meta.get("published") or "")
+    # The crawl did not know it yet. A later one may have found the date, of the
+    # item itself or of the notice it is attached to.
+    for address in (url, record.get("url"), record.get("parent_url")):
+        try:
+            if day := dates.get(canonicalize(str(address or ""))):
+                return day
+        except ValueError:
+            continue
+    return ""
+
+
+def _finish(
+    doc: CleanDocument, url: str, version: versions.Version, site: str, posted: str
+) -> CleanDocument:
     """Label a document, and say which version of the page it is."""
 
     crawl_meta = version.record.get("meta") or {}
@@ -250,6 +272,8 @@ def _finish(doc: CleanDocument, url: str, version: versions.Version, site: str) 
         version_date=version.first_seen,
         version_run_id=version.first_run_id,
     )
+    if posted:
+        doc.meta["published"] = posted
     doc.university_id = site
     doc.file_type = _file_type(version.content_path)
     return doc
@@ -278,8 +302,8 @@ def _page_says(run_dir: Path, url: str, record: dict, cache: _Cache) -> tuple[st
     return says["heading"], says["labels"]
 
 
-def _labels(site_dir: Path, cache: _Cache) -> tuple[dict[str, str], set[str]]:
-    """What links have ever called each file, and the files that NOC pages link to.
+def _labels(site_dir: Path, cache: _Cache) -> tuple[dict[str, str], set[str], set[str]]:
+    """What links have ever called each file, the files that NOC pages link to, and all they do.
 
     Every crawl counts: a notice scrolls off the page that named it, and the same
     file may be linked elsewhere as just "Details". A page's own heading is kept
@@ -289,18 +313,21 @@ def _labels(site_dir: Path, cache: _Cache) -> tuple[dict[str, str], set[str]]:
 
     labels: dict[str, set[str]] = {}
     listed: set[str] = set()
+    pages: set[str] = set()
 
     for run_dir, url, record in versions.all_captures(site_dir):
         if private.is_noc_listing(str(record.get("parent_url") or "")):
             listed.add(url)
 
         links = record.get("document_links") or []
-        if not links:
+        if not links and not record.get("links"):
             continue
 
         address = str(record.get("url") or url)
         heading, said = _page_says(run_dir, url, record, cache)
         listing = private.is_noc_listing(url) or private.names_noc(heading)
+        if listing:
+            pages |= versions.linked_from(url, record)
         for link in links:
             label = str(said.get(link) or "")
             if not listing and not private.names_noc(label):
@@ -313,7 +340,7 @@ def _labels(site_dir: Path, cache: _Cache) -> tuple[dict[str, str], set[str]]:
             if listing:
                 listed.add(file)
 
-    return {url: " | ".join(sorted(said)) for url, said in labels.items()}, listed
+    return {url: " | ".join(sorted(said)) for url, said in labels.items()}, listed, pages
 
 
 class _Withheld:
@@ -388,6 +415,8 @@ class _Corpus:
     withheld: list[str]
     # Left out because someone decided so, not because the site changed.
     excluded: set[str]
+    # Items that were too old to download.
+    listed: list[Chunk] = field(default_factory=list)
     # Whether a document from an earlier update may be used again.
     may_keep: Callable[[str, CleanDocument], bool] = lambda _url, _old: False
 
@@ -405,7 +434,8 @@ def _read_site(
 ) -> _Corpus:
     captures = versions.latest(site_dir)
     _suspected, removed = versions.removals(site_dir)
-    labels, listed = _labels(site_dir, cache)
+    labels, listed, noc_links = _labels(site_dir, cache)
+    dates = versions.known_dates(site_dir)
     corpus = _Corpus({}, [], [], set())
     keys: dict[str, str] = {}
 
@@ -506,7 +536,9 @@ def _read_site(
                 corpus.docs[url] = old  # no worse than what could be read now
                 continue
         if doc:
-            corpus.docs[url] = _finish(doc, url, version, config.site)
+            corpus.docs[url] = _finish(
+                doc, url, version, config.site, _posted(url, version.record, dates)
+            )
 
     # Now that all are known: the same file may have come by under another name, or
     # have been saved again, which changes the file but not what it says.
@@ -534,21 +566,81 @@ def _read_site(
             corpus.withheld.append(url)
 
     withheld.save()
+
+    # A list may link an item by another address than the one it was captured under.
+    captured_as: dict[str, set[str]] = {}
+    for url, version in captures.items():
+        for address in (url, canonicalize(version.url or url)):
+            captured_as.setdefault(address, set()).add(url)
+    settled = {*corpus.docs, *corpus.withheld, *corpus.excluded, *removed}
+
+    for url, item in versions.left_out(site_dir).items():
+        file_type = _file_type(urlsplit(url).path)
+        if settled & {url, *captured_as.get(url, ())}:
+            continue
+        if not in_scope(url) or (file_types and file_type not in file_types):
+            continue
+        if page_number(url)[1] is not None:
+            continue  # a further page of a list, not an item
+        # Judged by its title alone, which often names a person.
+        said = " | ".join([*item["labels"], labels.get(url, ""), private.url_words(url)])
+        parent = str(item.get("parent_url") or "")
+        if url in listed or url in noc_links or any(map(private.is_noc_listing, (url, parent))):
+            continue
+        if private.names_noc(said):
+            continue
+        corpus.listed.append(_listing(url, item, file_type, config.site))
+
     corpus.may_keep = may_keep
     corpus.withheld.sort()
     corpus.excluded.update(corpus.withheld)
     return corpus
 
 
+def _listing(url: str, item: dict, file_type: str, site: str) -> Chunk:
+    """An item known by its title only, as something that can be searched for."""
+
+    title = item["title"] or private.url_words(url).strip()
+    doc_id = make_doc_id(url)
+    return Chunk(
+        chunk_id=doc_id,
+        doc_id=doc_id,
+        text=title,
+        ordinal=0,
+        canonical_url=url,
+        title=title,
+        university_id=site,
+        file_type=file_type,
+        published=item["published"],
+        meta={
+            "url": str(item.get("url") or url),
+            "parent_url": str(item.get("parent_url") or ""),
+            "tried": item["tried"],
+            "not_before": item["not_before"],
+        },
+    )
+
+
 def _drop_repeats(docs: dict[str, CleanDocument]) -> dict[str, CleanDocument]:
-    """Of several addresses with the same text, keep the shortest."""
+    """Of several addresses with the same text, keep the shortest.
+
+    It counts as new as the newest of them, and has no date if one of them has none:
+    a fee table is not past because a notice once said the same.
+    """
+
+    same: dict[str, list[str]] = {}
+    for url in sorted(docs, key=lambda url: (len(url), url)):
+        same.setdefault(docs[url].content_hash, []).append(url)
 
     kept: dict[str, CleanDocument] = {}
-    seen: set[str] = set()
-    for url in sorted(docs, key=lambda url: (len(url), url)):
-        if docs[url].content_hash not in seen:
-            seen.add(docs[url].content_hash)
-            kept[url] = docs[url]
+    for urls in same.values():
+        doc = docs[urls[0]]
+        days = [str(docs[url].meta.get("published") or "") for url in urls]
+        day = max(days) if all(days) else ""
+        if day != days[0]:
+            meta = {key: value for key, value in doc.meta.items() if key != "published"}
+            doc = replace(doc, meta={**meta, "published": day} if day else meta)
+        kept[urls[0]] = doc
     return dict(sorted(kept.items()))
 
 
@@ -680,6 +772,8 @@ def _update(
     update = Update(unreadable=corpus.unreadable, withheld=corpus.withheld)
 
     _purge(folder, current, set(corpus.withheld))
+    write_jsonl(folder / "listed.jsonl.new", corpus.listed)
+    os.replace(folder / "listed.jsonl.new", folder / LISTED)
 
     # A page that only moved has lost nothing: its text is there under the new address.
     texts = {doc.content_hash for doc in docs.values()}

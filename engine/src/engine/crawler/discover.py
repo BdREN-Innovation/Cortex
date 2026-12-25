@@ -44,6 +44,8 @@ class Discovered:
     # The date shown beside each link, and the page's own, as 2026-12-05.
     link_dates: dict[str, str] = field(default_factory=dict)
     published: str = ""
+    # What the page's list entry about each link says, for links of any kind.
+    link_titles: dict[str, str] = field(default_factory=dict)
     # The page's own title and main heading.
     heading: str = ""
     canonical_url: str = ""
@@ -183,11 +185,11 @@ def discover(html: str, url: str) -> Discovered:
     headings = [soup.title, soup.find("h1")]
 
     published = recency.page_date(soup)
+    dates, titles = recency.read_links(soup, base_url)
 
     return Discovered(
-        link_dates={
-            address: day.isoformat() for address, day in recency.link_dates(soup, base_url).items()
-        },
+        link_dates={address: day.isoformat() for address, day in dates.items()},
+        link_titles=titles,
         published=published.isoformat() if published else "",
         links=links,
         document_links=document_links,
