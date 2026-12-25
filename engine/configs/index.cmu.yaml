@@ -1,0 +1,19 @@
+# Chittagong Medical University: web pages and files.
+# `engine watch` uses it for data/index/cmu/live, after every crawl.
+
+site: cmu
+
+# Everything the site publishes may be found, NOC letters and office orders too.
+# Without this line such files are withheld (src/engine/knowledge/private.py).
+include_private: true
+
+# Keyword search: runs offline and needs no keys.
+retrieval_mode: "sparse"
+english_search: true
+
+backend: "numpy"
+
+chunk:
+  target_tokens: 350
+  overlap_tokens: 60
+  min_tokens: 40

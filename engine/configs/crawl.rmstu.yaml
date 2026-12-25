@@ -1,0 +1,28 @@
+# Rangamati Science and Technology University
+# Built by BdREN. Every setting is explained in crawl.example.yaml.
+
+site: rmstu
+
+seeds:
+  - https://rmstu.ac.bd/
+
+exclude_patterns:
+  - "/(?:login|logout|signin|signup|register|cart)(?:[/?]|$)"
+  # Switches the language of every page read after it.
+  - "/locale/"
+  # The same pages and files again.
+  - "^http://rmstu\\."
+  - "[?&]download=1"
+
+max_depth: 5
+max_pages: 1000
+
+assets:
+  download_documents: true
+  max_documents: 300
+
+fetch:
+  user_agent: "CortexEngine/0.1 (+https://github.com/BdREN-Innovation/Cortex)"
+  delay_seconds: 1.5
+  max_bytes: 15000000
+  obey_robots: true

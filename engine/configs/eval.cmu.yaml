@@ -1,0 +1,16 @@
+# How CMU questions are answered, for `engine ask` and `engine eval`.
+# Needs LLM_URL and LLM_API_KEY in engine/.env.
+
+top_k: 20
+min_answer_score: 0.5
+require_citation: true
+
+rag:
+  provider: "openai-compatible"
+  model: "Qwen4-35B-FP8"
+  # Keyword search puts the right passage in the first 20 far more often than
+  # first, so the model is given many and picks.
+  top_k: 20
+  min_coverage: 0.5                 # skip passages holding under half the question's words
+  max_context_chars: 12000
+  temperature: 0.0

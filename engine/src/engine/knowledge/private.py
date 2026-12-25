@@ -5,7 +5,8 @@ scanned letters. They print the national ID numbers and birth dates of staff,
 their spouses and their children. When in doubt, a file is withheld.
 
 `live/withheld.json` remembers every one found. To release a file withheld by
-mistake, move its line there from "withheld" to "released".
+mistake, move its line there from "withheld" to "released". `include_private: true`
+in configs/index.<site>.yaml switches all of this off for one site.
 """
 
 from __future__ import annotations

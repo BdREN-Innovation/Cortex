@@ -110,11 +110,13 @@ Without `tesseract-ocr-ben`, Bangla scans are left out.
 | For | Needs in `.env` |
 |---|---|
 | CUET's index (keyword search over web pages) | nothing |
+| The indexes of BRUR, CMU and RMSTU (keyword search, web pages and files) | nothing |
 | BdREN's index | `COHERE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY` |
 | Answers about CUET (`configs/eval.cuet.yaml`) | `LLM_URL`, and `LLM_API_KEY` if that server wants one |
 | Answers about BdREN (`configs/eval.bdren.yaml`) | the keys of its index, and `GEMINI_API_KEY` |
 
-Set `enabled: false` in `configs/sites.yaml` for a site whose keys you do not have.
+BRUR, CMU and RMSTU are off in `configs/sites.yaml`: set `enabled: true` once each
+university agrees. Set `enabled: false` in `configs/sites.yaml` for a site whose keys you do not have.
 The machine must reach the sites, and huggingface.co the first time it indexes.
 
 Try one site by hand first. A first full crawl of CUET takes a few hours:

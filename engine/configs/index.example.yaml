@@ -21,6 +21,10 @@ backend: ""
 collection: ""
 recreate_collection: false          # true WIPES the collection before indexing
 
+# Passport NOC letters and files with national ID numbers are left out of the
+# index. true indexes everything the site publishes.
+include_private: false
+
 # ── Embeddings ───────────────────────────────────────────────────────────
 # Names one of the embedders you register in knowledge/embedding.py.
 # Embeddings come from a hosted API; which provider and model is your choice,

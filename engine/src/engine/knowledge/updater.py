@@ -452,6 +452,29 @@ class _Withheld:
             _save_json(self._path, now)
 
 
+class _NothingWithheld(_Withheld):
+    """For a site whose index config says `include_private: true`.
+
+    `withheld.json` is left as it is, so taking the setting away withholds the same
+    files again, with those released by hand still released.
+    """
+
+    def has(self, url: str, version: versions.Version) -> bool:
+        return False
+
+    def released(self, url: str, version: versions.Version) -> bool:
+        return True
+
+    def has_text(self, text: str) -> bool:
+        return False
+
+    def released_text(self, text: str) -> bool:
+        return True
+
+    def save(self) -> None:
+        pass
+
+
 @dataclass
 class _Corpus:
     docs: dict[str, CleanDocument]
@@ -482,6 +505,7 @@ def _read_site(
     labels, listed, noc_links = _labels(site_dir, cache)
     dates = versions.known_dates(site_dir)
     corpus = _Corpus({}, [], [], set())
+    withholds = not isinstance(withheld, _NothingWithheld)
     keys: dict[str, str] = {}
 
     def is_private(text: str, url: str, version: versions.Version) -> bool:
@@ -630,9 +654,10 @@ def _read_site(
         # Judged by its title alone, which often names a person.
         said = " | ".join([*item["labels"], labels.get(url, ""), private.url_words(url)])
         parent = str(item.get("parent_url") or "")
-        if url in listed or url in noc_links or any(map(private.is_noc_listing, (url, parent))):
-            continue
-        if private.names_noc(said):
+        noc_list = url in listed or url in noc_links or any(
+            map(private.is_noc_listing, (url, parent))
+        )
+        if withholds and (noc_list or private.names_noc(said)):
             continue
         corpus.listed.append(_listing(url, item, file_type, config.site))
 
@@ -764,6 +789,9 @@ def update_index(
     if not config.site.strip():
         raise ValueError("Index config has an empty `site`")
 
+    if not isinstance(settings.get("include_private", False), bool):
+        raise ValueError("`include_private` in the index config must be true or false")
+
     folder = live_dir(data_root, config.site)
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -804,7 +832,9 @@ def _update(
         list(settings.get("file_types") or []),
         in_scope,
         previous,
-        _Withheld(folder / "withheld.json"),
+        (_NothingWithheld if settings.get("include_private") else _Withheld)(
+            folder / "withheld.json"
+        ),
         cache,
         rebuild,
     )

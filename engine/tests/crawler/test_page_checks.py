@@ -108,6 +108,15 @@ def test_a_template_canonical_tag_does_not_merge_every_page():
     assert _page_address("https://x.test/", "https://x.test/index.html", rules) == "https://x.test/"
 
 
+def test_page_two_of_a_list_is_not_a_copy_of_page_one():
+    rules = ScopeRules(allowed_domains=["x.test"])
+    people = "https://x.test/people"
+    assert _page_address(people, f"{people}?page=2", rules) == f"{people}?page=2"
+    assert _page_address(people, f"{people}/page/2", rules) == f"{people}/page/2"
+    assert _page_address(people, f"{people}?page=1", rules) == people
+    assert _page_address(people, f"{people}?tab=staff", rules) == people
+
+
 @pytest.mark.parametrize(
     ("url", "name"),
     [

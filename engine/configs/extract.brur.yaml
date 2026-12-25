@@ -1,0 +1,8 @@
+# The banner of each department repeats its name up to seven times, and other
+# sliding rows hold copies of their own items.
+selectors:
+  drop:
+    - ".slider-section"
+    - "#top-slider"
+    - ".owl-item.cloned"
+    - "img[alt='images not found']"

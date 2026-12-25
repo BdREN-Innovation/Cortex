@@ -39,7 +39,7 @@ from engine.crawler.discover import discover, is_document_url
 from engine.crawler.fetcher import BrowserUnavailable, FetchPolicy, Fetcher
 from engine.crawler.frontier import Frontier, ScopeRules, canonicalize
 from engine.crawler.page_checks import page_problem
-from engine.crawler.recency import AgeLimit, RecentPolicy, parse_day
+from engine.crawler.recency import AgeLimit, RecentPolicy, page_number, parse_day
 from engine.crawler.render import RenderPolicy
 from engine.crawler.skips import Skip
 
@@ -320,7 +320,25 @@ def _document_subfolder(url: str) -> str:
 
 
 
-def _document_filename(url: str, ordinal: int) -> str:
+# The extension for a file whose address has none, such as /file.php?id=7.
+_FILE_SUFFIXES = {
+    "application/pdf": ".pdf",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "text/csv": ".csv",
+}
+
+
+def _file_suffix(content_type: str) -> str:
+    """The extension for a Content-Type header, or "" if it is no kind of file we keep."""
+
+    return _FILE_SUFFIXES.get(content_type.split(";")[0].strip().lower(), "")
+
+
+def _document_filename(url: str, ordinal: int, content_type: str = "") -> str:
     """Create a safe filename for a downloaded document."""
 
     path = urlsplit(url).path
@@ -333,6 +351,9 @@ def _document_filename(url: str, ordinal: int) -> str:
         name,
         fallback=f"document-{ordinal}.bin",
     )
+
+    if not is_document_url(url):
+        name += _file_suffix(content_type)
 
     return f"{ordinal:04d}-{name}"
 
@@ -423,7 +444,7 @@ async def _download_document(
         )
 
     subfolder = _document_subfolder(document_url)
-    filename = _document_filename(document_url, ordinal)
+    filename = _document_filename(document_url, ordinal, asset.content_type)
     document_path = docs_dir / subfolder / filename
 
     digest = hashlib.sha256(asset.content).hexdigest()
@@ -472,13 +493,16 @@ def _page_address(canonical_tag: str, page_url: str, rules: ScopeRules) -> str:
 
     Many sites put one fixed canonical tag in a shared template, naming the home
     page or a development host. Believing it would make every page a duplicate of
-    the first.
+    the first. Page 2 of a list often names page 1, and has entries of its own.
     """
 
     if not canonical_tag or urlsplit(page_url).fragment:
         return page_url
 
     if rules.out_of_scope_reason(canonical_tag, 0) is not None:
+        return page_url
+
+    if (page_number(page_url)[1] or 1) > 1 and page_number(canonical_tag)[1] is None:
         return page_url
 
     names_home = urlsplit(canonical_tag).path in {"", "/"} and not urlsplit(canonical_tag).query
@@ -879,6 +903,47 @@ async def crawl_async(
                     )
                     await keep_file(url, canonicalize(url), parent)
 
+            async def keep_unnamed_file(url: str, depth: int) -> None:
+                """Save what looked like a page and turned out to be a file."""
+                parent_url = frontier.parent_of(url)
+                posted = ages.too_old(url, url, listed_on=parent_url, is_file=True)
+
+                if posted:
+                    stated = ages.stated(url, url)
+                    aged_files.setdefault(
+                        url,
+                        Skip(
+                            url=url,
+                            reason=skips.TOO_OLD,
+                            detail=_why_old(posted, stated),
+                            parent_url=parent_url,
+                            depth=depth,
+                            published=stated,
+                        ),
+                    )
+                    return
+
+                documents_seen.add(url)
+                # Only its address and depth are used, to describe the file.
+                parent = CrawledPage(
+                    page_id="", url=parent_url, canonical_url=parent_url, status=0,
+                    content_type="", content_path="", fetched_at="", depth=max(depth - 1, 0),
+                )
+
+                if documents_saved < config.assets.max_documents - reserved_files:
+                    await keep_file(url, url, parent)
+                    return
+
+                outcome = Skip(
+                    url=url,
+                    reason=skips.MAX_DOCUMENTS,
+                    detail=f"assets.max_documents is {config.assets.max_documents}",
+                    parent_url=parent_url,
+                    depth=depth,
+                )
+                failed_documents.append(outcome)
+                turned_away[url] = (url, parent, outcome)
+
             # Earlier pages whose own address was just asked for. If that did not
             # bring them back, the address they were once found at is asked too.
             second_tries: list[tuple[str, versions.Version]] = []
@@ -1001,6 +1066,16 @@ async def crawl_async(
                     batch,
                     results,
                 ):
+                    if (
+                        isinstance(result, Skip)
+                        and result.reason == skips.NOT_HTML
+                        and _file_suffix(result.detail)
+                        and config.assets.download_documents
+                    ):
+                        if batch_url not in documents_seen:
+                            await keep_unnamed_file(batch_url, depth)
+                        continue
+
                     if isinstance(result, Skip):
                         pages_skipped += 1
 

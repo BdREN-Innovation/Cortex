@@ -168,6 +168,11 @@ _COMMON_ENGLISH_WORDS = frozenset({
 
 _WORD_RE = re.compile(r"[a-zA-Z]{2,}")
 
+# In a long garbled text a few of these turn up by chance. Of 153 PDFs from two
+# universities, garbled ones had up to 1.0%, and English ones at least 1.6%
+# (a calendar that is all dates and labels), or 7% and more for prose.
+_MIN_COMMON_WORDS = 0.013
+
 
 def lacks_common_words(text: str, min_words: int = 20) -> bool:
     """Catches the specific failure mode font checks and is_garbled() both
@@ -187,7 +192,7 @@ def lacks_common_words(text: str, min_words: int = 20) -> bool:
     if len(words) < min_words:
         return False  # not enough Latin-alpha content to judge reliably
     hits = sum(1 for w in words if w in _COMMON_ENGLISH_WORDS)
-    return hits == 0
+    return hits / len(words) < _MIN_COMMON_WORDS
 
 # Bengali Unicode block. Used to exempt windows whose source lines contain
 # real Bengali script from the "no common English words" garbled check —

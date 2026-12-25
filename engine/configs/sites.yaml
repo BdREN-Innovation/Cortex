@@ -41,6 +41,42 @@ sites:
     full_every: 7d
     index: index.cuet.yaml
 
+  # Built by BdREN. Switch each on once that university has agreed to it.
+  - config: crawl.brur.yaml
+    enabled: false
+    quick_pages:
+      - https://brur.ac.bd/
+      - https://brur.ac.bd/noc-and-office-order
+      - https://brur.ac.bd/tender
+      - https://brur.ac.bd/career
+    quick_every: 6h
+    full_every: 7d
+    index: index.brur.yaml
+    extract: extract.brur.yaml
+
+  - config: crawl.cmu.yaml
+    enabled: false
+    quick_pages:
+      - https://cmu.edu.bd/
+      - https://cmu.edu.bd/notices
+      - https://cmu.edu.bd/news-events/1
+      - https://cmu.edu.bd/news-events/2
+    quick_every: 6h
+    full_every: 7d
+    index: index.cmu.yaml
+    extract: extract.cmu.yaml
+
+  - config: crawl.rmstu.yaml
+    enabled: false
+    quick_pages:
+      - https://rmstu.ac.bd/
+      - https://rmstu.ac.bd/notice-all
+      - https://rmstu.ac.bd/all-news
+      - https://rmstu.ac.bd/tender
+    quick_every: 6h
+    full_every: 7d
+    index: index.rmstu.yaml
+
   - config: crawl.uiu.yaml
     enabled: false
     quick_pages:

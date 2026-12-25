@@ -194,7 +194,8 @@ uv run engine ask "..." --index data/index/cuet/live --config configs/eval.cuet.
 * Passport clearance notices (NOC), and unreadable files that may be one, are
   withheld: see `private.py`. `live/report.json` lists them, with everything the
   last update did. To release one withheld by mistake, move its line in
-  `live/withheld.json` from `withheld` to `released`.
+  `live/withheld.json` from `withheld` to `released`. `include_private: true` in
+  the index config withholds nothing for that site.
 * A changed model or backend gets a new collection, and the old one is deleted.
 * Each passage's `meta` says which `version` of the page it is and since when.
 

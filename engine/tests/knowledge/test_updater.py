@@ -1102,3 +1102,15 @@ def test_a_short_page_is_kept_when_it_says_how_to_reach_someone(crawls, update):
         "/empty": "No Research added!",
     })
     assert update().new == [BASE + "/mail", BASE + "/phone"]
+
+
+def test_a_site_may_index_everything_it_publishes(crawls, update, live, readable_files):
+    pages = {"/": page("Home"), "/noc": page("NOC list")}
+    crawls.run(pages, files={"/f/1.pdf": (NOC.encode(), "")})
+    assert update().withheld
+    everything = update({"include_private": True})
+    assert not everything.withheld and "Passport" in texts(live)
+    # Without the setting it is withheld again.
+    assert update().withheld and b"Passport" not in everything_in(live)
+    with pytest.raises(ValueError, match="include_private"):
+        update({"include_private": "yes"})
