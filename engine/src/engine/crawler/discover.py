@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from engine.crawler import recency
+
 # Linked files worth pulling down.
 DOCUMENT_EXTENSIONS = (
     ".pdf",
@@ -39,6 +41,9 @@ class Discovered:
     # What the page says about each linked file: the link's words, and those of
     # the table row or list item around it. A file's own name is often a hash.
     document_labels: dict[str, str] = field(default_factory=dict)
+    # The date shown beside each link, and the page's own, as 2026-12-05.
+    link_dates: dict[str, str] = field(default_factory=dict)
+    published: str = ""
     # The page's own title and main heading.
     heading: str = ""
     canonical_url: str = ""
@@ -177,7 +182,13 @@ def discover(html: str, url: str) -> Discovered:
 
     headings = [soup.title, soup.find("h1")]
 
+    published = recency.page_date(soup)
+
     return Discovered(
+        link_dates={
+            address: day.isoformat() for address, day in recency.link_dates(soup, base_url).items()
+        },
+        published=published.isoformat() if published else "",
         links=links,
         document_links=document_links,
         document_labels=_document_labels(soup, base_url),

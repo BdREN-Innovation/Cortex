@@ -52,6 +52,7 @@ own unfinished work.
 | 3 | `discover.py` | Find links and linked files in HTML | through `test_pipeline_documents.py` |
 | | `page_checks.py` | Does a page need a browser? Did the capture work? | `test_page_checks.py` |
 | | `render.py` | Wait, scroll, press "load more", read tabs | `test_dynamic_site.py` |
+| | `recency.py` | How old a notice, news item or event is, and which are too old to take | `test_recency.py` |
 | | `sitemap.py` | Pages the site lists but may not link | `test_page_checks.py`, `test_dynamic_site.py` |
 | | `versions.py` | Number each version of a page or file, find old ones | `test_versions.py` |
 | 4 | `pipeline.py` | Chain them together, write the artifacts | `test_pipeline_documents.py` |
@@ -258,6 +259,7 @@ can quietly undo.
 | Missing pages that exist | raise `max_depth`, add seeds, loosen `include_patterns` |
 | Getting rate-limited or blocked | raise `fetch.delay_seconds` |
 | A huge PDF library swamping the run | `assets.max_documents` |
+| Old notices wanted too, or a shorter window | `recent.days` (31; 0 for no limit). What it left out is `too_old` in `skipped_pages.jsonl` and `failed_documents.jsonl` |
 | Missing a whole section | add it to `seeds` — sitemap URLs make good seeds |
 
 **Content problems are not yours.** Cookie banners and nav menus in the

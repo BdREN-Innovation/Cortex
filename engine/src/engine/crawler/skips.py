@@ -43,6 +43,8 @@ MOVED = "moved"
 MAX_PAGES = "max_pages"
 # Linked after assets.max_documents files had been saved.
 MAX_DOCUMENTS = "max_documents"
+# A notice, news item or event from before recent.days.
+TOO_OLD = "too_old"
 # Still queued when the crawl stopped on an unexpected error.
 CRAWL_STOPPED = "crawl_stopped"
 # Fetched, but reading links from it or saving it to disk failed.
@@ -67,6 +69,8 @@ class Skip:
     # The page that linked to it, when known. Seeds have none.
     parent_url: str = ""
     depth: int | None = None
+    # When it was posted, for one that is too old.
+    published: str = ""
     # Links found on a page that was not kept, so its menu is still followed.
     # For the crawl only; not written to the record.
     links: list[str] = field(default_factory=list, repr=False)

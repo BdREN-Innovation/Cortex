@@ -38,6 +38,15 @@ assets:
   max_documents: 25                 # separate budget: one 300-page manual must not
                                     # eat the page budget
 
+# Notices, news and events, and the files they link to: only those from the last
+# month. They are most of the files on a university site and few people ask about
+# old ones. Every other page and file is captured whatever its age. The date comes
+# from the list, the page itself, its address or the sitemap; an item without a
+# date is captured. One that was captured in time stays in the knowledge base.
+recent:
+  days: 31                          # 0 for no limit
+  # sections: ["jobs"]              # more words that name such a section here
+
 fetch:
   user_agent: "CortexEngine/0.1 (+https://github.com/BdREN-Innovation/Cortex)"
   delay_seconds: 1.0                # per host. Do not lower without permission.

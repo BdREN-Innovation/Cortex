@@ -224,6 +224,7 @@ def _says_gone(skip: dict) -> bool:
 # Left out without asking the site for it.
 _NEVER_ASKED = {
     skips.MAX_PAGES, skips.MAX_DOCUMENTS, skips.MAX_DEPTH, skips.OFF_SCOPE, skips.CRAWL_STOPPED,
+    skips.TOO_OLD,
 }
 
 
@@ -385,6 +386,27 @@ def known_addresses(site_dir: Path, exclude_run_id: str = "") -> set[str]:
                 continue
 
     return known
+
+
+def known_dates(site_dir: Path, exclude_run_id: str = "") -> dict[str, str]:
+    """When the items of earlier runs were posted, captured or left out for their age."""
+
+    dates: dict[str, str] = {}
+
+    for run_dir in _runs(site_dir):
+        if run_dir.name == exclude_run_id:
+            continue
+        for url, record in _captures(run_dir):
+            if day := (record.get("meta") or {}).get("published"):
+                dates[url] = str(day)
+        for skip in _skipped(run_dir):
+            if skip.get("published"):
+                try:
+                    dates[canonicalize(str(skip.get("url") or ""))] = str(skip["published"])
+                except ValueError:
+                    continue
+
+    return dates
 
 
 def save(path: Path, content: bytes, unchanged_copy: Path | None) -> bytes:
