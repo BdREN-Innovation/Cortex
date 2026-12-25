@@ -105,8 +105,7 @@ sudo apt install tesseract-ocr tesseract-ocr-ben libreoffice-writer libreoffice-
 cp .env.example .env && chmod 600 .env            # then fill in the keys below
 ```
 
-Run the first two again after every update of the code. Without `tesseract-ocr-ben`,
-Bangla scans are left out.
+Without `tesseract-ocr-ben`, Bangla scans are left out.
 
 | For | Needs in `.env` |
 |---|---|
@@ -142,6 +141,7 @@ Restart=always
 RestartSec=30
 KillMode=mixed
 TimeoutStopSec=90
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target
@@ -150,6 +150,14 @@ WantedBy=multi-user.target
 ```bash
 sudo systemctl enable --now cortex
 uv run engine status
+```
+
+After every update of the code:
+
+```bash
+uv sync --frozen
+uv run playwright install --with-deps chromium
+sudo systemctl restart cortex
 ```
 
 `engine status` exits with 1 when a job failed, is late, or needs a person, so any

@@ -1022,3 +1022,73 @@ def test_programs_that_are_not_installed_are_named(crawls, update, monkeypatch):
     warning = update().warning
     assert "2 pages or files could not be read" in warning
     assert "LibreOffice is needed" in warning and "no data for ben" in warning
+
+
+@pytest.mark.parametrize("name", ["current.json", "chunks.jsonl", "documents.jsonl"])
+def test_a_damaged_index_does_not_hide_that_the_site_emptied(crawls, update, live, name):
+    crawls.run({f"/p{n}": page(f"Subject{n}") for n in range(20)})
+    update()
+    crawls.run({"/p0": page("Subject0", "New.")})
+    update()  # so that there is an earlier generation to compare with
+    crawls.run({f"/p{n}": page("Maintenance") for n in range(20)})
+    assert len(update().held) == 19
+    path = live / name if name == "current.json" else store.resolve_index(live) / name
+    path.write_text("")
+
+    report = update()
+    assert len(report.held) >= 18 and "Subject7" in texts(live)
+
+
+def test_a_damaged_index_with_nothing_to_compare_needs_a_person(crawls, update, live):
+    crawls.run({"/fees": FEES})
+    update()
+    (store.resolve_index(live) / "documents.jsonl").write_text("")
+    report = update()
+    assert report.unchecked and "check that nothing is missing" in report.warning
+    assert not update().unchecked
+
+
+def test_a_disk_that_fails_to_answer_is_not_damage(crawls, update, live, monkeypatch):
+    crawls.run({"/fees": FEES})
+    update()
+    before = store.resolve_index(live)
+
+    def fails(_path):
+        raise OSError(24, "Too many open files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(updater, "resolve_index", fails)
+        with pytest.raises(OSError, match="Too many"):
+            update()
+    assert store.resolve_index(live) == before and "Tuition" in texts(live)
+
+
+def test_lost_vectors_are_noticed(crawls, update, live):
+    crawls.run({"/fees": FEES})
+    update()
+    (store.resolve_index(live) / "vectors.npy").write_bytes(b"")
+    update()
+    assert "Tuition" in ask(live, "tuition")[0]
+
+
+def test_a_damaged_index_stays_until_there_is_a_new_one(
+    crawls, update, live, embedder, readable_files
+):
+    crawls.run({"/fees": FEES}, files={"/f/1.pdf": (NOC.encode(), "")})
+    assert update().withheld
+    current = store.resolve_index(live)
+    with (current / "documents.jsonl").open("a") as out:
+        out.write("{cut")
+    crawls.run({"/fees": page("Tuition", "New.")})
+    embedder.fail_after = 0
+    with pytest.raises(RuntimeError):
+        update()
+    assert (current / "chunks.jsonl").exists()
+
+
+def test_a_damaged_list_of_private_files_is_named(crawls, update, live):
+    crawls.run({"/fees": FEES})
+    update()
+    (live / "withheld.json").write_text("")
+    with pytest.raises(ValueError, match="withheld.json is damaged"):
+        update()

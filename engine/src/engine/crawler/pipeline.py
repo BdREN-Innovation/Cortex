@@ -33,6 +33,7 @@ from urllib.parse import urljoin, urlsplit
 import yaml
 
 from engine.contracts.documents import CrawlManifest, CrawledPage, make_doc_id
+from engine.contracts.jsonio import flush
 from engine.crawler import sitemap, skips, versions
 from engine.crawler.discover import discover, is_document_url
 from engine.crawler.fetcher import BrowserUnavailable, FetchPolicy, Fetcher
@@ -255,6 +256,7 @@ def _write_jsonl(path: Path, records: list[dict]) -> None:
                 )
                 + "\n"
             )
+    flush(partial)
     os.replace(partial, path)
 
 
@@ -1708,7 +1710,10 @@ async def crawl_async(
         ),
         encoding="utf-8",
     )
+    # Before the crawl is recorded as done, or a power cut could leave it done but empty.
+    flush(partial_manifest)
     os.replace(partial_manifest, manifest_path)
+    flush(run_dir)
 
     log.info(
         "Crawl complete: site=%s "

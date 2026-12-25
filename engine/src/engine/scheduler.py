@@ -358,7 +358,7 @@ def _index(
         allow_removals=allow_removals,
     )
     job.error, job.warning = "", update.warning
-    job.needs_a_person = bool(update.held)
+    job.needs_a_person = bool(update.held or update.unchecked)
     job.run_id, job.pages, job.summary = update.generation, update.documents, update.summary
 
 

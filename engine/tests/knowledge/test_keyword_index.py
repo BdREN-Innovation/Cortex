@@ -207,3 +207,14 @@ def test_eval_says_when_the_model_was_down(index, tmp_path, monkeypatch, capsys)
     shown = capsys.readouterr()
     assert "LLM_URL" in shown.err
     assert "hallucination_rate           0.000" in shown.out
+    report = next((tmp_path / "runs").rglob("report.md")).read_text()
+    assert "These numbers are not valid" in report
+
+
+def test_a_missing_cohere_key_is_named(monkeypatch):
+    from engine.knowledge.embedding import CohereEmbedder
+
+    monkeypatch.setenv("COHERE_API_KEY", "")
+    monkeypatch.delenv("CO_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="COHERE_API_KEY"):
+        CohereEmbedder()

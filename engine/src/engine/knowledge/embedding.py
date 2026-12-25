@@ -54,6 +54,7 @@ TEAM B OWNS THIS FILE.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Protocol
 
@@ -198,6 +199,11 @@ class CohereEmbedder:
         self.batch_size = batch_size
         self.max_retries = max_retries
         self.dimensions = 1024  # embed-multilingual-v3.0's fixed output size
+        if not (os.environ.get("COHERE_API_KEY") or os.environ.get("CO_API_KEY") or "").strip():
+            # Cohere itself would only say "unauthorized", after five tries.
+            raise ValueError(
+                "COHERE_API_KEY is not set. Copy engine/.env.example to engine/.env and fill it in."
+            )
         self._client = cohere.Client()  # reads COHERE_API_KEY from env
 
     def embed(self, texts: list[str]) -> np.ndarray:

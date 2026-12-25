@@ -42,7 +42,7 @@ from urllib.parse import urljoin, urlsplit
 import numpy as np
 
 from engine.contracts.documents import Chunk, CleanDocument, make_doc_id
-from engine.contracts.jsonio import read_json, read_jsonl, write_json, write_jsonl
+from engine.contracts.jsonio import flush, read_json, read_jsonl, write_json, write_jsonl
 from engine.crawler import versions
 from engine.crawler.discover import discover
 from engine.crawler.frontier import canonicalize
@@ -70,7 +70,7 @@ from engine.knowledge.store import (
 log = logging.getLogger(__name__)
 
 # Raise this when files are read in a new way: every page is then read again.
-READER = "2"
+READER = "3"
 # Raise this when text is cut in a new way: every document is then cut again.
 CHUNKER = "2"
 # A file that OCR could not read whole is tried again after this long.
@@ -113,6 +113,8 @@ class Update:
     withheld: list[str] = field(default_factory=list)
     # Programs this machine lacks that some of the unreadable files need.
     missing: list[str] = field(default_factory=list)
+    # The index in use was damaged beyond comparing the new one with it.
+    unchecked: bool = False
 
     @property
     def summary(self) -> str:
@@ -129,6 +131,11 @@ class Update:
             parts.append(
                 f"{len(self.held)} documents vanished from the site at once and were kept; "
                 "if that is right, run refresh with --allow-removals"
+            )
+        if self.unchecked:
+            parts.append(
+                "the index was damaged and was built again; check that nothing is missing, "
+                "because there was nothing to compare it with"
             )
         if self.unreadable:
             parts.append(f"{len(self.unreadable)} pages or files could not be read")
@@ -197,19 +204,21 @@ def _hash(*parts) -> str:
 
 def _save_json(path: Path, payload) -> None:
     """Write a file whole or not at all: a half-written one would stop every update."""
-    write_json(path.with_name(path.name + ".new"), payload)
-    os.replace(path.with_name(path.name + ".new"), path)
+    new = path.with_name(path.name + ".new")
+    write_json(new, payload)
+    flush(new)
+    os.replace(new, path)
+    flush(path.parent)
 
 
-def _flush(path: Path) -> None:
-    """Have the disk really hold a file or folder, so that a power cut cannot empty it."""
-    if path.is_dir() and os.name == "nt":
-        return  # Windows cannot do this for a folder
-    handle = os.open(path, os.O_RDONLY if path.is_dir() else os.O_RDWR)
+def _load_json(path: Path, advice: str) -> dict:
+    """What `_save_json` wrote, or {} if there is none."""
+    if not path.is_file():
+        return {}
     try:
-        os.fsync(handle)
-    finally:
-        os.close(handle)
+        return read_json(path)
+    except ValueError as exc:
+        raise ValueError(f"{path} is damaged: {advice}") from exc
 
 
 def _missing_programs(files: list[str], extract: ExtractConfig) -> list[str]:
@@ -217,7 +226,8 @@ def _missing_programs(files: list[str], extract: ExtractConfig) -> list[str]:
 
     missing = []
     suffixes = {Path(file).suffix.lower() for file in files}
-    if suffixes & LEGACY_OFFICE.keys():
+    # The built-in reader knows .doc only; the others stay unread with it.
+    if suffixes & (LEGACY_OFFICE.keys() if extract.parser else {".doc"}):
         try:
             find_soffice()
         except RuntimeError as exc:
@@ -385,7 +395,11 @@ class _Withheld:
 
     def __init__(self, path: Path):
         self._path = path
-        self._saved = read_json(path) if path.is_file() else {}
+        self._saved = _load_json(
+            path,
+            "restore it from a backup, or delete it: private files are then found anew, "
+            "and files released by hand are withheld again",
+        )
         self._released: dict[str, str] = self._saved.get("released") or {}
         found = self._saved.get("withheld") or {}
         if self._saved.get("rules") != private.RULES:
@@ -780,7 +794,7 @@ def _update(
     allow_removals: bool,
     cache: _Cache,
 ) -> Update:
-    current, previous, published, old_meta = _in_use(folder)
+    current, previous, published, old_meta, damaged = _in_use(folder)
 
     # Which documents should be in the index?
     corpus = _read_site(
@@ -796,10 +810,12 @@ def _update(
     )
     docs = _drop_repeats(corpus.docs)
     update = Update(
-        unreadable=corpus.unreadable, withheld=corpus.withheld, missing=corpus.missing
+        unreadable=corpus.unreadable, withheld=corpus.withheld, missing=corpus.missing,
+        unchecked=damaged and not previous,
     )
 
-    _purge(folder, current, set(corpus.withheld))
+    if not damaged:  # else it may be in use still, and goes once there is a new one
+        _purge(folder, current, set(corpus.withheld))
     write_jsonl(folder / "listed.jsonl.new", corpus.listed)
     os.replace(folder / "listed.jsonl.new", folder / LISTED)
 
@@ -860,7 +876,9 @@ def _update(
 
     # The Qdrant collections this folder has filled and not deleted yet.
     record = folder / "collections.json"
-    ours = set(read_json(record)["collections"]) if record.is_file() else set()
+    ours = set(
+        _load_json(record, "delete it and run refresh with --rebuild").get("collections") or []
+    )
 
     embedder = vectors = store = None
     if not sparse_only and (rebuild or not same or backend == "qdrant"):
@@ -932,14 +950,14 @@ def _update(
         stale = _sync_remote(store, chunks, vectors, published, everything)
 
     for path in [*building.iterdir(), building]:
-        _flush(path)
+        flush(path)
     building.rename(folder / update.generation)
     pointer = folder / "current.json.new"
     write_json(pointer, {"generation": update.generation})
-    _flush(pointer)
-    _flush(folder)
+    flush(pointer)
+    flush(folder)
     os.replace(pointer, folder / "current.json")
-    _flush(folder)
+    flush(folder)
 
     if store is not None:
         # Only now: until the switch, readers were still being sent to them.
@@ -958,27 +976,50 @@ def _update(
     return update
 
 
-def _in_use(folder: Path) -> tuple[Path, dict[str, CleanDocument], dict[str, dict], dict]:
-    """The generation in use: its folder, documents and chunks by address or id, and settings.
+def _in_use(
+    folder: Path,
+) -> tuple[Path, dict[str, CleanDocument], dict[str, dict], dict, bool]:
+    """The generation in use: its folder, documents by address, chunks by id, settings,
+    and whether a power cut or a full disk damaged it.
 
-    If a power cut or a full disk damaged it, there is nothing in use. The captures
-    and the cache are still there, so the update then builds all of it again.
+    A damaged one is built again: the captures and the cache are still there. What
+    documents can be read, from it or from the one before, are returned even so,
+    because a site that emptied at once must still be noticed. A disk that merely
+    fails to answer is not damage: that raises, and the job is tried again.
     """
+
+    def documents(generation: Path) -> dict[str, CleanDocument]:
+        rows = read_jsonl(generation / "documents.jsonl", factory=CleanDocument.from_dict)
+        return {doc.canonical_url: doc for doc in rows}
+
+    broken = (FileNotFoundError, EOFError, ValueError, KeyError, TypeError, AttributeError)
+    current = None
     try:
         current = resolve_index(folder)
         if current == folder:
-            return folder, {}, {}, {}
-        documents = read_jsonl(current / "documents.jsonl", factory=CleanDocument.from_dict)
+            return folder, {}, {}, {}, False
+        previous = documents(current)
         chunks = read_jsonl(current / "chunks.jsonl", factory=Chunk.from_dict)
-        meta = read_json(current / "index_meta.json")
-        previous = {doc.canonical_url: doc for doc in documents}
         published = {chunk.chunk_id: asdict(chunk) for chunk in chunks}
+        meta = read_json(current / "index_meta.json")
         if len(published) != meta["chunk_count"] or len(previous) != meta["doc_count"]:
             raise ValueError("some of its rows are gone")
-        return current, previous, published, meta
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        if meta["dimensions"]:
+            vectors = np.load(current / "vectors.npy", mmap_mode="r")
+            if len(vectors) != len(published):
+                raise ValueError("some of its vectors are gone")
+        return current, previous, published, meta, False
+    except broken as exc:
         log.error("The index in %s is damaged and is built again: %r", folder, exc)
-        return folder, {}, {}, {}
+
+    others = sorted(folder.glob("gen-*"), key=lambda path: (path == current, path.name))
+    for generation in reversed(others):
+        try:
+            if found := documents(generation):
+                return folder, found, {}, {}, True
+        except broken:
+            continue
+    return folder, {}, {}, {}, True
 
 
 def _cut(

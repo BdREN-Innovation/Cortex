@@ -46,6 +46,13 @@ def render_report(report: RunReport) -> str:
     lines.append(f"- Started: {report.started_at}  Finished: {report.finished_at}")
     lines.append("")
 
+    if errors := agg.get("error_count"):
+        lines.append(
+            f"> **These numbers are not valid.** {errors} of {report.case_count} questions "
+            "were not answered at all because of an error; see the reasons below."
+        )
+        lines.append("")
+
     lines.append("## Headline")
     lines.append("")
     lines.append(
