@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
@@ -34,7 +35,7 @@ import yaml
 from engine.contracts.documents import CrawlManifest, CrawledPage, make_doc_id
 from engine.crawler import sitemap, skips, versions
 from engine.crawler.discover import discover, is_document_url
-from engine.crawler.fetcher import FetchPolicy, Fetcher
+from engine.crawler.fetcher import BrowserUnavailable, FetchPolicy, Fetcher
 from engine.crawler.frontier import Frontier, ScopeRules, canonicalize
 from engine.crawler.page_checks import page_problem
 from engine.crawler.recency import AgeLimit, RecentPolicy, parse_day
@@ -241,9 +242,10 @@ def _safe_filename(value: str, fallback: str = "asset") -> str:
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:
-    """Write dictionaries as one JSON object per line."""
+    """Write dictionaries as one JSON object per line, all of them or no file."""
 
-    with path.open("w", encoding="utf-8") as handle:
+    partial = path.with_name(path.name + ".part")
+    with partial.open("w", encoding="utf-8") as handle:
         for record in records:
             handle.write(
                 json.dumps(
@@ -253,6 +255,7 @@ def _write_jsonl(path: Path, records: list[dict]) -> None:
                 )
                 + "\n"
             )
+    os.replace(partial, path)
 
 
 def _config_to_dict(config: CrawlConfig) -> dict:
@@ -962,6 +965,9 @@ async def crawl_async(
                         batch_urls
                     )
 
+                except BrowserUnavailable:
+                    raise  # ends the crawl, which then counts as failed
+
                 except Exception as exc:
                     pages_skipped += len(
                         batch_urls
@@ -1645,7 +1651,9 @@ async def crawl_async(
         / "manifest.json"
     )
 
-    manifest_path.write_text(
+    # Written whole and last: a run without it did not finish, and is not used.
+    partial_manifest = manifest_path.with_name("manifest.json.part")
+    partial_manifest.write_text(
         json.dumps(
             {
                 "run_id": manifest.run_id,
@@ -1700,6 +1708,7 @@ async def crawl_async(
         ),
         encoding="utf-8",
     )
+    os.replace(partial_manifest, manifest_path)
 
     log.info(
         "Crawl complete: site=%s "

@@ -92,7 +92,8 @@ class Site:
 
 
 _SITE_KEYS = {
-    "url", "config", "quick_pages", "quick_every", "full_every", "enabled", "index", "extract",
+    "url", "config", "max_pages", "quick_pages", "quick_every", "full_every", "enabled", "index",
+    "extract",
 }
 
 
@@ -120,6 +121,10 @@ def load_sites(path: str | Path) -> dict[str, Site]:
             if entry.get("url")
             else load_config(path.parent / entry["config"])
         )
+        if "max_pages" in entry:
+            if not isinstance(entry["max_pages"], int) or entry["max_pages"] < 1:
+                raise ValueError(f"{label}: max_pages must be a whole number above 0")
+            config = replace(config, max_pages=entry["max_pages"])
         site = Site(
             config=config,
             quick_pages=list(entry.get("quick_pages") or []),
@@ -167,6 +172,8 @@ class Job:
     error: str = ""
     # It worked, but someone should look.
     warning: str = ""
+    # It cannot put itself right, so `engine status` fails until someone acts.
+    needs_a_person: bool = False
     run_id: str = ""
     pages: int = 0
     summary: str = ""
@@ -290,9 +297,19 @@ def _judge(run_dir: Path, site: Site, kind: str, previous_pages: int) -> tuple[s
         return f"no page could be captured: {reasons}", "", manifest
 
     if kind == "full":
+        skipped = manifest["pages_skipped_by_reason"]
+        notes = []
         if previous_pages and pages < previous_pages / 2:
-            return "", f"only {pages} pages, last time {previous_pages}", manifest
-        return "", "", manifest
+            notes.append(f"only {pages} pages, last time {previous_pages}")
+        failed = skipped.get(skips.FETCH_FAILED, 0)
+        if failed > max(5, 0.1 * (pages + failed)):
+            notes.append(f"{failed} pages did not load")
+        if left := skipped.get(skips.MAX_PAGES, 0):
+            notes.append(
+                f"{left} addresses were left out by the limit of {site.config.max_pages} pages; "
+                "raise max_pages for this site"
+            )
+        return "", "; ".join(notes), manifest
 
     wanted = {canonicalize(page) for page in site.quick_pages}
     missing = []
@@ -341,6 +358,7 @@ def _index(
         allow_removals=allow_removals,
     )
     job.error, job.warning = "", update.warning
+    job.needs_a_person = bool(update.held)
     job.run_id, job.pages, job.summary = update.generation, update.documents, update.summary
 
 
@@ -382,7 +400,7 @@ def run(
         # takes the whole process down is not simply started again.
         job.started = time.time()
         job.failures += 1
-        job.error, job.warning = "did not finish", ""
+        job.error, job.warning, job.needs_a_person = "did not finish", "", False
         store.put(site.name, kind, job)
 
         try:
@@ -537,10 +555,15 @@ def _when(moment: float) -> str:
 
 
 def status(sites: dict[str, Site], data_root: str | Path) -> tuple[str, bool]:
-    """Return a readable report and whether every enabled site is healthy."""
+    """Return a readable report and whether every enabled site is healthy.
+
+    Not healthy: a job failed, one needs a person, or one is late. Without a
+    worker a job is late as soon as it is due, because nothing will start it.
+    """
 
     store = Store(data_root)
-    lines = ["worker is running" if store.busy("_worker") else "worker is NOT running"]
+    working = store.busy("_worker")
+    lines = ["worker is running" if working else "worker is NOT running"]
     healthy = True
 
     for site in sites.values():
@@ -559,6 +582,14 @@ def status(sites: dict[str, Site], data_root: str | Path) -> tuple[str, bool]:
             else:
                 next_ = "now" if due <= time.time() else _when(due)
             lines.append(f"  {kind:<6} last success {_when(job.succeeded)}, next {next_}")
+            # A new site has never run (due since 0), which is not late for a worker.
+            grace = site.every(kind) + TIME_LIMIT[kind] if working else 0
+            if due is not None and (due or not working) and due + grace <= time.time():
+                if not store.busy(site.name):
+                    healthy = False
+                    lines.append("         LATE")
+            if job.needs_a_person:
+                healthy = False
             if job.summary and not job.error:
                 lines.append(f"         {job.summary}")
             if job.warning:

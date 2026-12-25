@@ -236,7 +236,8 @@ def _gemini_generate(
             "Install it with: uv add google-genai"
         ) from exc
 
-    client = genai.Client()
+    # Without a limit a connection that stalls would hold the question for ever.
+    client = genai.Client(http_options=types.HttpOptions(timeout=120_000))
 
     prompt = (
         f"{SYSTEM_PROMPT}\n\n"
@@ -333,10 +334,11 @@ def _openai_compatible_generate(
             "The openai-compatible provider needs LLM_URL in engine/.env "
             "and a model (rag.model or --model)."
         )
+    key = os.environ.get("LLM_API_KEY", "").strip()  # a server of one's own may need none
     try:
         response = httpx.post(
             f"{url.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {os.environ.get('LLM_API_KEY', '')}"},
+            headers={"Authorization": f"Bearer {key}"} if key else {},
             json={
                 "model": model,
                 "temperature": float(temperature),
@@ -662,8 +664,8 @@ def answer(
 
     if provider == "openai-compatible":
         text, used = _only_cited(text, used)
-        if text.startswith(REFUSAL_TEXT):
-            text = REFUSAL_TEXT  # some models go on to explain what they did find
+    if provider != "extractive" and text.startswith(REFUSAL_TEXT):
+        text = REFUSAL_TEXT  # some models go on to explain what they did find
 
     # The model has been instructed to use this exact refusal string.
     if (

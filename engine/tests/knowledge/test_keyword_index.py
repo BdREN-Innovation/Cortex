@@ -170,3 +170,40 @@ def test_ask_reads_the_rag_settings_of_an_eval_config(index, tmp_path, monkeypat
     assert REFUSAL_TEXT not in capsys.readouterr().out
     assert main(["ask", question, "--index", str(index), "--config", str(config)]) == 0
     assert REFUSAL_TEXT in capsys.readouterr().out
+
+
+def test_without_a_config_ask_refuses_what_the_index_does_not_know(index, capsys):
+    from engine.cli.main import main
+
+    assert main(["ask", "Which career suits a marine biologist?", "--index", str(index)]) == 0
+    shown = capsys.readouterr()
+    assert REFUSAL_TEXT in shown.out and "No model is used" in shown.err
+
+
+def test_a_model_server_without_a_key_gets_no_empty_header(ask, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "")
+    _, sent = ask("Thirty [1].")
+    assert "Authorization" not in sent["headers"]
+
+
+def test_a_refusal_with_a_remark_is_a_refusal_for_every_model(monkeypatch):
+    monkeypatch.setattr(rag, "_gemini_generate", lambda **_: (f"{REFUSAL_TEXT} But see [1].", {}))
+    chunks = Fixed(_chunk("a", "seats"))
+    assert answer("seats", chunks, RagConfig(provider="gemini", model="m")).refused
+
+
+def test_eval_says_when_the_model_was_down(index, tmp_path, monkeypatch, capsys):
+    from engine.cli.main import main
+
+    monkeypatch.delenv("LLM_URL", raising=False)
+    config = tmp_path / "eval.yaml"
+    config.write_text("rag:\n  provider: openai-compatible\n  model: m\n")
+    dataset = tmp_path / "golden.yaml"
+    dataset.write_text(
+        'cases:\n  - {case_id: a, question: "How many seats are there?", answerable: false}\n'
+    )
+    args = ["--dataset", str(dataset), "--index", str(index), "--config", str(config)]
+    assert main(["--data-root", str(tmp_path), "eval", *args]) == 2
+    shown = capsys.readouterr()
+    assert "LLM_URL" in shown.err
+    assert "hallucination_rate           0.000" in shown.out

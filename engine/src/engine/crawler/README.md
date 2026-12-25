@@ -140,13 +140,14 @@ uv run engine status             # last success, next run, failures (exit code 1
 uv run engine refresh cuet       # update one site now
 ```
 
-* The worker must stay running, on a machine that stays on. Run it under
-  something that restarts it (systemd, Docker), from the `engine/` folder. After
-  a restart it carries on from `data/schedule/jobs.db`. The first full crawl of a
+* The worker must stay running, on a machine that stays on: see "Run it on a
+  server" in the main README. After a restart it carries on from `data/schedule/jobs.db`. The first full crawl of a
   site has to finish before its quick checks start.
 * A failed crawl is tried again after 15 minutes, then 30, 60 and so on. Nothing
   already saved is touched. Each crawl's output is in `data/schedule/<site>-<kind>.log`.
-* For alerts, run `engine status` from whatever monitors the server.
+* For alerts, run `engine status` from whatever monitors the server. It exits with 1
+  when a job failed, is late (also because the worker is gone) or needs a person.
+* A run without a `manifest.json` was cut off, and is ignored.
 * A quick run's folder holds only what it visited, **not the whole site**. Do not
   give it to `engine index`; the live index below reads all runs together.
 * With an `index:` config in the list, the search index is brought in line after

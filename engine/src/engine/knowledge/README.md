@@ -175,7 +175,7 @@ that answers people is `data/index/<site>/live`, kept by `updater.py`:
 ```bash
 uv run engine refresh cuet                 # crawl what changes often, then index
 uv run engine refresh cuet --kind index    # index only
-uv run engine ask "..." --index data/index/cuet/live
+uv run engine ask "..." --index data/index/cuet/live --config configs/eval.cuet.yaml
 ```
 
 * `engine watch` updates it after each crawl, for sites with `index:` in
@@ -187,8 +187,10 @@ uv run engine ask "..." --index data/index/cuet/live
   failed update leaves the old answers in place. Reopen the index to see the new one.
 * With Qdrant it fills its own collection, `<collection>-live-<model>`, and can
   refill it without embedding again. Only one machine may keep a site's index.
+* Without `--config` no model is used: `ask` shows the passage that matches best.
 * If more than a fifth of the documents vanish at once they are kept and `status`
-  warns, because that is usually a broken site. `--allow-removals` accepts it.
+  fails, because that is usually a broken site. `--allow-removals` accepts it.
+* An index damaged by a power cut is built again from the captures by the next update.
 * Passport clearance notices (NOC), and unreadable files that may be one, are
   withheld: see `private.py`. `live/report.json` lists them, with everything the
   last update did. To release one withheld by mistake, move its line in

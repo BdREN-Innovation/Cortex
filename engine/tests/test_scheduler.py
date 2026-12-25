@@ -298,6 +298,7 @@ def test_the_shipped_site_list_is_valid():
         ("url: https://a.test/\n    quick_every: daily", "not a duration"),
         ("url: https://a.test/\n    quick_pages: [https://b.test/]", "outside the site's"),
         ("quick_every: 1h", "either url or config"),
+        ("url: https://a.test/\n    max_pages: many", "whole number"),
     ],
 )
 def test_mistakes_in_the_list_are_refused(tmp_path, entry, problem):
@@ -321,6 +322,38 @@ def test_refresh_and_status(sites_file, uni, data, capsys):
     assert engine("refresh", "uni")[0] == 1
     code, report = engine("status")
     assert code == 1 and "FAILED 1 time(s)" in report
+
+
+def test_status_notices_that_nothing_runs_any_more(site, sites_file, data):
+    store = Store(data)
+    sites = {"uni": site}
+    now = time.time()
+    store.put("uni", "full", Job(started=now, succeeded=now))
+    assert scheduler.status(sites, data)[1]
+
+    # Two hours on, the hourly check is late, unless a worker is just behind.
+    store.put("uni", "full", Job(started=now - 2 * HOUR, succeeded=now - 2 * HOUR))
+    report, healthy = scheduler.status(sites, data)
+    assert not healthy and "LATE" in report
+    with store.lock("_worker"):
+        assert scheduler.status(sites, data)[1]
+        store.put("uni", "full", Job(started=now - DAY, succeeded=now - DAY))
+        assert not scheduler.status(sites, data)[1]
+
+
+def test_status_fails_while_a_job_needs_a_person(site, data):
+    now = time.time()
+    store = Store(data)
+    store.put("uni", "full", Job(started=now, succeeded=now, warning="read this"))
+    assert scheduler.status({"uni": site}, data)[1]
+    store.put("uni", "full", Job(started=now, succeeded=now, needs_a_person=True))
+    assert not scheduler.status({"uni": site}, data)[1]
+
+
+def test_a_full_crawl_says_what_it_left_out(sites_file, uni, data):
+    sites_file.write_text(sites_file.read_text() + "    max_pages: 2\n")
+    job = run(load_sites(sites_file)["uni"], "full", data)
+    assert job.pages == 2 and "raise max_pages" in job.warning
 
 
 # ── from a change on the site to a new answer ──────────────────────────────

@@ -52,6 +52,9 @@ from engine.knowledge.chunking import ChunkConfig, TokenizerUnavailable, chunk_d
 from engine.knowledge.documents import ExtractConfig, extract_documents
 from engine.knowledge.embedding import build_embedder
 from engine.knowledge.indexer import IndexConfig
+from engine.knowledge.office import LEGACY_OFFICE, find_soffice
+from engine.knowledge.parsers import build_parser
+from engine.knowledge.pdf import ocr_problem
 from engine.knowledge.store import (
     LISTED,
     IndexMeta,
@@ -77,9 +80,6 @@ RETRY = timedelta(hours=6)
 # or a "down for maintenance" page than a real clear-out.
 MAX_LOSS = 0.2
 MIN_LOSS = 5
-# Generations kept, the one in use included. A reader may still have the one
-# before open.
-KEEP_GENERATIONS = 2
 EMBED_AT_ONCE = 96
 
 _FILE_TYPES = {
@@ -90,6 +90,7 @@ _FILE_TYPES = {
     ".xlsx": "excel",
     ".ppt": "powerpoint",
     ".pptx": "powerpoint",
+    ".csv": "excel",  # so that an index of web pages only leaves it out
 }
 
 
@@ -110,6 +111,8 @@ class Update:
     held: list[str] = field(default_factory=list)
     # Kept out because of the personal data in them.
     withheld: list[str] = field(default_factory=list)
+    # Programs this machine lacks that some of the unreadable files need.
+    missing: list[str] = field(default_factory=list)
 
     @property
     def summary(self) -> str:
@@ -129,6 +132,7 @@ class Update:
             )
         if self.unreadable:
             parts.append(f"{len(self.unreadable)} pages or files could not be read")
+        parts.extend(self.missing)
         return "; ".join(parts)
 
 
@@ -195,6 +199,32 @@ def _save_json(path: Path, payload) -> None:
     """Write a file whole or not at all: a half-written one would stop every update."""
     write_json(path.with_name(path.name + ".new"), payload)
     os.replace(path.with_name(path.name + ".new"), path)
+
+
+def _flush(path: Path) -> None:
+    """Have the disk really hold a file or folder, so that a power cut cannot empty it."""
+    if path.is_dir() and os.name == "nt":
+        return  # Windows cannot do this for a folder
+    handle = os.open(path, os.O_RDONLY if path.is_dir() else os.O_RDWR)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def _missing_programs(files: list[str], extract: ExtractConfig) -> list[str]:
+    """What to install to read these files: their content paths."""
+
+    missing = []
+    suffixes = {Path(file).suffix.lower() for file in files}
+    if suffixes & LEGACY_OFFICE.keys():
+        try:
+            find_soffice()
+        except RuntimeError as exc:
+            missing.append(str(exc))
+    if ".pdf" in suffixes and not extract.parser and (problem := ocr_problem()):
+        missing.append(problem)
+    return missing
 
 
 class _Unreadable(Exception):
@@ -415,6 +445,7 @@ class _Corpus:
     withheld: list[str]
     # Left out because someone decided so, not because the site changed.
     excluded: set[str]
+    missing: list[str] = field(default_factory=list)
     # Items that were too old to download.
     listed: list[Chunk] = field(default_factory=list)
     # Whether a document from an earlier update may be used again.
@@ -591,6 +622,9 @@ def _read_site(
             continue
         corpus.listed.append(_listing(url, item, file_type, config.site))
 
+    corpus.missing = _missing_programs(
+        [captures[url].content_path for url in corpus.unreadable if url in captures], extract
+    )
     corpus.may_keep = may_keep
     corpus.withheld.sort()
     corpus.excluded.update(corpus.withheld)
@@ -719,9 +753,13 @@ def update_index(
     folder = live_dir(data_root, config.site)
     folder.mkdir(parents=True, exist_ok=True)
 
+    extract = extract or ExtractConfig()
+    # A parser without its keys would fail for every page, and the job still pass.
+    build_parser(extract.parser)
+
     with closing(_Cache(folder / "cache.db")) as cache:
         update = _update(
-            folder, config, settings, extract or ExtractConfig(), Path(data_root), in_scope,
+            folder, config, settings, extract, Path(data_root), in_scope,
             rebuild, allow_removals, cache,
         )
         cache.forget_unused()
@@ -742,19 +780,7 @@ def _update(
     allow_removals: bool,
     cache: _Cache,
 ) -> Update:
-    current = resolve_index(folder)
-    has_current = current != folder
-    previous: dict[str, CleanDocument] = {}
-    published: dict[str, dict] = {}
-    if has_current:
-        previous = {
-            doc.canonical_url: doc
-            for doc in read_jsonl(current / "documents.jsonl", factory=CleanDocument.from_dict)
-        }
-        published = {
-            chunk.chunk_id: asdict(chunk)
-            for chunk in read_jsonl(current / "chunks.jsonl", factory=Chunk.from_dict)
-        }
+    current, previous, published, old_meta = _in_use(folder)
 
     # Which documents should be in the index?
     corpus = _read_site(
@@ -769,7 +795,9 @@ def _update(
         rebuild,
     )
     docs = _drop_repeats(corpus.docs)
-    update = Update(unreadable=corpus.unreadable, withheld=corpus.withheld)
+    update = Update(
+        unreadable=corpus.unreadable, withheld=corpus.withheld, missing=corpus.missing
+    )
 
     _purge(folder, current, set(corpus.withheld))
     write_jsonl(folder / "listed.jsonl.new", corpus.listed)
@@ -789,7 +817,6 @@ def _update(
     if not docs:
         raise ValueError(f"no readable page or file has been captured for {config.site}")
 
-    old_meta = read_json(current / "index_meta.json") if has_current else {}
     chunking = _hash("chunking", CHUNKER, asdict(config.chunk))
     reusable = not rebuild and old_meta.get("config", {}).get("chunking") == chunking
     docs, chunks, uncut = _cut(
@@ -904,10 +931,15 @@ def _update(
         _save_json(record, {"collections": sorted(ours)})
         stale = _sync_remote(store, chunks, vectors, published, everything)
 
+    for path in [*building.iterdir(), building]:
+        _flush(path)
     building.rename(folder / update.generation)
     pointer = folder / "current.json.new"
     write_json(pointer, {"generation": update.generation})
+    _flush(pointer)
+    _flush(folder)
     os.replace(pointer, folder / "current.json")
+    _flush(folder)
 
     if store is not None:
         # Only now: until the switch, readers were still being sent to them.
@@ -917,10 +949,36 @@ def _update(
     _drop_collections(record, ours, collection)
     _purge(folder, folder / update.generation, set(corpus.withheld))
 
-    for old in sorted(folder.glob("gen-*"))[:-KEEP_GENERATIONS]:
-        shutil.rmtree(old, ignore_errors=True)
+    # The one before stays, because a reader may still have it open. Not simply the
+    # two latest names: they hold the time, and a clock may be set back.
+    for old in folder.glob("gen-*"):
+        if old.name not in {update.generation, current.name}:
+            shutil.rmtree(old, ignore_errors=True)
 
     return update
+
+
+def _in_use(folder: Path) -> tuple[Path, dict[str, CleanDocument], dict[str, dict], dict]:
+    """The generation in use: its folder, documents and chunks by address or id, and settings.
+
+    If a power cut or a full disk damaged it, there is nothing in use. The captures
+    and the cache are still there, so the update then builds all of it again.
+    """
+    try:
+        current = resolve_index(folder)
+        if current == folder:
+            return folder, {}, {}, {}
+        documents = read_jsonl(current / "documents.jsonl", factory=CleanDocument.from_dict)
+        chunks = read_jsonl(current / "chunks.jsonl", factory=Chunk.from_dict)
+        meta = read_json(current / "index_meta.json")
+        previous = {doc.canonical_url: doc for doc in documents}
+        published = {chunk.chunk_id: asdict(chunk) for chunk in chunks}
+        if len(published) != meta["chunk_count"] or len(previous) != meta["doc_count"]:
+            raise ValueError("some of its rows are gone")
+        return current, previous, published, meta
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log.error("The index in %s is damaged and is built again: %r", folder, exc)
+        return folder, {}, {}, {}
 
 
 def _cut(
@@ -985,10 +1043,18 @@ def _to_cut(doc: CleanDocument) -> tuple:
 
 def _purge(folder: Path, current: Path, withheld: set[str]) -> None:
     """Delete the generations not in use that hold text now known to be private."""
+    if not withheld:
+        return
     for old in folder.glob("gen-*"):
-        if old != current and withheld & {
-            row["canonical_url"] for row in read_jsonl(old / "documents.jsonl")
-        }:
+        if old == current:
+            continue
+        try:
+            private_text = withheld & {
+                row["canonical_url"] for row in read_jsonl(old / "documents.jsonl")
+            }
+        except (OSError, ValueError, KeyError):
+            private_text = True  # half deleted already, so nobody can say
+        if private_text:
             shutil.rmtree(old, ignore_errors=True)
 
 

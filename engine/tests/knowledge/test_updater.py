@@ -942,3 +942,83 @@ def test_private_text_goes_even_if_all_must_be_cut_again(
     update()
     update()
     assert len(cut) == 1
+
+
+# ── after an accident ──────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    "name", ["current.json", "documents.jsonl", "chunks.jsonl", "index_meta.json"]
+)
+def test_an_index_damaged_by_a_power_cut_is_built_again(crawls, update, live, embedder, name):
+    crawls.run({"/fees": FEES, "/bus": BUS})
+    update()
+    asked = len(embedder.asked)
+    path = live / name if name == "current.json" else store.resolve_index(live) / name
+    path.write_text("")
+
+    assert update().documents == 2
+    assert "Tuition" in ask(live, "tuition")[0]
+    assert len(embedder.asked) == asked + 1  # the question; the pages come from the cache
+
+
+def test_a_half_deleted_old_generation_stops_nothing(crawls, update, live):
+    crawls.run({"/fees": FEES})
+    update()
+    old = store.resolve_index(live)
+    crawls.run({"/fees": page("Tuition", "New.")})
+    update()
+    (old / "documents.jsonl").unlink()
+    crawls.run({"/fees": page("Tuition", "Newer.")})
+    assert update().changed == [f"{BASE}/fees"]
+    assert not old.exists()
+
+
+def test_a_clock_set_back_does_not_delete_the_index_in_use(crawls, update, live):
+    crawls.run({"/fees": FEES})
+    update()
+    for year in ("2090", "2091"):
+        name = f"gen-{year}0101T000000000000Z"
+        store.resolve_index(live).rename(live / name)
+        (live / "current.json").write_text(json.dumps({"generation": name}))
+        crawls.run({"/fees": page("Tuition", year)})
+        update()
+    assert "2091" in ask(live, "tuition")[0]
+    assert len(list(live.glob("gen-*"))) == 2
+
+
+def test_a_csv_is_not_a_web_page(crawls, update, live):
+    run_dir = crawls.run({"/fees": FEES, "/list": page("Applicant")})
+    path = run_dir / "pages.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    (run_dir / "docs").mkdir()
+    (run_dir / rows[1]["content_path"]).rename(run_dir / "docs/list.csv")
+    rows[1]["content_path"] = "docs/list.csv"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    assert update({"file_types": ["html"]}).documents == 1
+    assert "Applicant" not in texts(live)
+
+
+def test_a_parser_without_its_keys_fails_the_update(crawls, update, monkeypatch):
+    monkeypatch.setenv("DOCLING_URL", "")
+    monkeypatch.setenv("DOCLING_API_KEY", "")
+    crawls.run({"/fees": FEES})
+    with pytest.raises(ValueError, match="DOCLING_URL"):
+        update(extract=ExtractConfig(parser="docling"))
+
+
+def test_programs_that_are_not_installed_are_named(crawls, update, monkeypatch):
+    from engine.knowledge import pdf
+
+    def none():
+        raise RuntimeError("LibreOffice is needed to read .doc files")
+
+    monkeypatch.setattr(updater, "find_soffice", none)
+    monkeypatch.setattr("pytesseract.get_languages", lambda: ["eng", "osd"])
+    assert "ben" in pdf.ocr_problem()
+    with pytest.raises(RuntimeError, match="tesseract-ocr-ben"):
+        pdf.extract_ocr("any.pdf")
+
+    crawls.run({"/fees": FEES}, files={"/a.pdf": (b"%PDF-broken", ""), "/b.doc": (b"broken", "")})
+    warning = update().warning
+    assert "2 pages or files could not be read" in warning
+    assert "LibreOffice is needed" in warning and "no data for ben" in warning

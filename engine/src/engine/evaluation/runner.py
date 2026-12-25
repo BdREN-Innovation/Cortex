@@ -270,6 +270,7 @@ def aggregate_results(results: list[EvalResult]) -> dict:
             "mean_citation_precision": 0.0,
             "hallucination_rate": 0.0,
             "case_count": 0,
+            "error_count": 0,
         }
 
     answerable = [r for r in results if r.answerable]
@@ -284,13 +285,15 @@ def aggregate_results(results: list[EvalResult]) -> dict:
     # Hallucination: an unanswerable case where the system answered anyway
     # (did not refuse). This is the single most important number in the
     # report — it is what decides whether the system can be trusted.
-    hallucinated = [r for r in unanswerable if not r.refused]
-    hallucination_rate = (
-        len(hallucinated) / len(unanswerable) if unanswerable else 0.0
-    )
+    # A case that raised (no metrics) gave no answer at all, so not a wrong one.
+    errors = [r for r in results if not r.metrics]
+    answered = [r for r in unanswerable if r.metrics]
+    hallucinated = [r for r in answered if not r.refused]
+    hallucination_rate = len(hallucinated) / len(answered) if answered else 0.0
 
     return {
         "case_count": len(results),
+        "error_count": len(errors),
         "pass_rate": _pass_rate(results),
         "pass_rate_answerable": _pass_rate(answerable),
         "pass_rate_unanswerable": _pass_rate(unanswerable),

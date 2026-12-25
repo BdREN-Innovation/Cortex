@@ -218,7 +218,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     from engine.knowledge.graph_answers import GraphAnswers
     from engine.knowledge.rag import RagConfig
     from engine.knowledge.recent_first import Listed, answer_recent_first
-    from engine.knowledge.retriever import load_retriever
+    from engine.knowledge.retriever import SparseRetriever, load_retriever
 
     if not args.index and not args.graph:
         raise SystemExit("engine ask needs --index, --graph, or both")
@@ -230,6 +230,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     retriever = load_retriever(args.index) if args.index else None
     graph = GraphAnswers.open(args.graph) if args.graph else None
+    if retriever and payload.get("provider", "") in ("", "extractive"):
+        print(
+            "No model is used: this is the passage that matches best, not a checked answer. "
+            "For answers pass --config configs/eval.<site>.yaml",
+            file=sys.stderr,
+        )
+        if isinstance(retriever, SparseRetriever):
+            # Otherwise any passage with one word of the question would count.
+            payload.setdefault("min_coverage", 0.5)
     listed = Listed.beside(args.index, retriever.university_id) if retriever else None
     result = answer_recent_first(
         args.question,
@@ -295,6 +304,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         shown = f"{value:.3f}" if isinstance(value, float) else value
         print(f"  {key:<28} {shown}")
     print(f"\nreport -> {out_dir}")
+
+    if errors := [result for result in report.results if not result.metrics]:
+        print(
+            f"\nerror: {len(errors)} of {len(report.results)} questions were not answered at all, "
+            f"so the numbers say little. The first: {errors[0].failure_reason}",
+            file=sys.stderr,
+        )
+        return 2
 
     # Non-zero exit lets CI gate on a regression. Which metric gates the build
     # is named on the command line, so it is not fixed here either.

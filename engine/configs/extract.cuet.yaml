@@ -4,6 +4,7 @@
 #
 # `--stage combine` uses documents.files.jsonl when it is there.
 
+# Needs DOCLING_URL and DOCLING_API_KEY in engine/.env.
 parser: docling-rapidocr          # English scans too; Bangla ones go to <out>.unread.json
 min_text_chars: 200
 save_tables: true

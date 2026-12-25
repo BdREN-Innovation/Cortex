@@ -137,3 +137,15 @@ def test_numbers_survive_deleting_old_runs(crawl, tmp_path):
         (tmp_path / "sites/site" / name / "pages.jsonl").unlink()
 
     assert crawl("run-4", Site({HOME: _page("four")}))[HOME]["version"] == 4
+
+
+def test_a_run_cut_off_while_saving_is_ignored(crawl, tmp_path):
+    crawl("run-1", Site({HOME: _page("Hello")}))
+    crawl("run-2", Site({HOME: _page("Hello"), NOTICE: _page("Exam on Monday")}))
+    site_dir = tmp_path / "sites/site"
+    (site_dir / "run-2/manifest.json").unlink()
+
+    assert NOTICE not in versions.latest(site_dir)
+    assert crawl("run-3", Site({HOME: _page("Hello"), NOTICE: _page("Exam on Monday")}))[NOTICE][
+        "change_status"
+    ] == "new"

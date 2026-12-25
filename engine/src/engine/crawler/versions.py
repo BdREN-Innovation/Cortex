@@ -80,17 +80,22 @@ class Version:
 def _runs(site_dir: Path) -> list[Path]:
     """Finished runs, oldest first."""
 
-    def started(run_dir: Path) -> tuple[str, str]:
-        try:
-            manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
-            return str(manifest.get("started_at") or ""), run_dir.name
-        except (OSError, ValueError):
-            return "", run_dir.name
-
     if not site_dir.is_dir():
         return []
 
-    return sorted((p for p in site_dir.iterdir() if (p / "pages.jsonl").is_file()), key=started)
+    runs = []
+    for run_dir in site_dir.iterdir():
+        if not (run_dir / "pages.jsonl").is_file():
+            continue
+        try:
+            manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+            runs.append((str(manifest.get("started_at") or ""), run_dir.name, run_dir))
+        except (OSError, ValueError, AttributeError):
+            # Cut off while it was being saved. What it did list would make the rest
+            # of its new pages look like ones already captured.
+            log.warning("Ignoring %s: it did not finish", run_dir)
+
+    return [run_dir for _started, _name, run_dir in sorted(runs)]
 
 
 def all_captures(site_dir: Path) -> Iterator[tuple[Path, str, dict]]:
