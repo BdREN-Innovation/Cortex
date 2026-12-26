@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 
 import pytest
 from bs4 import BeautifulSoup
@@ -460,3 +462,55 @@ def test_a_docling_table_gives_the_same_rows():
 def test_a_title_says_what_the_page_is_about(title, heading, expected):
     html = f"<title>{title}</title><h1> </h1><h1>{heading}</h1><main>Text</main>"
     assert extract(html, "u").title == (title if expected is None else expected)
+
+
+def pages_of(rows: list[list[str]], size: int) -> str:
+    """A list as Docling reads it from a PDF: a table a page, names on the first."""
+    parts = [rows[n : n + size] for n in range(0, len(rows), size)]
+    return "\n\n".join(rows_to_markdown(part) for part in parts)
+
+
+@pytest.mark.parametrize("digits", ["0123456789", "০১২৩৪৫৬৭৮৯"])
+def test_a_list_that_goes_on_over_the_page_keeps_its_names(digits):
+    people = [
+        [str(n).translate(str.maketrans("0123456789", digits)), f"Person{n}x", "Civil Engineering"]
+        for n in range(1, 160)
+    ]
+    chunks = chunk_document(document(pages_of([["No", "Name", "Dept"], *people], 40)))
+    assert len(chunks) > 5
+    assert all("| No | Name | Dept |" in c.text for c in chunks)
+    text = "\n".join(c.text for c in chunks)
+    assert all(text.count(f"Person{n}x") == 1 for n in range(1, 160))
+
+
+def test_a_list_without_names_does_not_take_a_person_for_them():
+    people = [[str(n), f"Person{n}x", "Civil Engineering " * 3] for n in range(51, 150)]
+    text = "\n".join(c.text for c in chunk_document(document(rows_to_markdown(people))))
+    assert all(text.count(f"Person{n}x") == 1 for n in range(51, 150))
+    long = [["51", "Rahim", "graphs"], ["52", "Karim", "words " * 500]]
+    lines = "\n".join(c.text for c in chunk_document(document(rows_to_markdown(long)))).split("\n")
+    assert not [line for line in lines if "Rahim" in line and "Karim" in line]
+    assert all(line.startswith("52; Karim; ") for line in lines if "words" in line)
+
+
+def test_a_title_in_the_first_row_does_not_replace_the_names():
+    rows = [["Seat plan 2026", "", ""], ["Roll", "Name", "Room"]]
+    rows += [[f"A{n}", f"Person{n}", "101"] for n in range(150)]
+    chunks = chunk_document(document(rows_to_markdown(rows)))
+    assert all("| Roll | Name | Room |\n| ---" in c.text for c in chunks if "Person" in c.text)
+    assert sum(c.text.count("Seat plan 2026") for c in chunks) == 1
+
+
+def test_a_cell_beyond_the_last_name_is_kept():
+    table = f"| A | B |\n| --- | --- |\n| x | {'words ' * 400}| Extra |\n| y | z |"
+    assert "Extra" in "".join(c.text for c in chunk_document(document(table)))
+
+
+def test_asking_does_not_wait_for_the_chunker():
+    code = """
+import sys, engine.knowledge.rag, engine.knowledge.retriever, engine.knowledge.graph_boost
+assert not {"docling_core", "transformers"} & set(sys.modules)
+from engine.knowledge import ChunkConfig, chunk_documents
+assert ChunkConfig().target_tokens == 350
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

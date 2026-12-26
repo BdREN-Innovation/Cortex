@@ -6,7 +6,8 @@
 site: bdren
 
 backend: "qdrant"
-collection: "bdren-v1"              # own collection — do not reuse cuet-v1
+# bdren-v1 holds passages cut the old way, and the recorded results use it.
+collection: "bdren-v2"              # own collection — do not reuse cuet-v1
 recreate_collection: false          # first build for this collection; safe to leave true once, switch to false after
 
 embedding_provider: "cohere"

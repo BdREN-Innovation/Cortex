@@ -110,12 +110,17 @@ class _RecordingRetriever:
         self.seen = {}
 
     def retrieve(self, query, top_k=5):
-        chunks = list(self._inner.retrieve(query, top_k=top_k))
+        return self._note(self._inner.retrieve(query, top_k=top_k))
+
+    def _note(self, chunks):
         self.seen.update((chunk.chunk_id, chunk) for chunk in chunks)
         return chunks
 
     def __getattr__(self, name):
-        return getattr(self._inner, name)
+        found = getattr(self._inner, name)
+        if name == "candidates":  # a hybrid retriever's two lists
+            return lambda *args, **kwargs: tuple(map(self._note, found(*args, **kwargs)))
+        return found
 
 
 def score_case(case: EvalCase, retriever: Retriever, config: EvalConfig | None = None) -> EvalResult:

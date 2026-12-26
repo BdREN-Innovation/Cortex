@@ -88,6 +88,28 @@ def test_files_are_citable(corpus):
     assert rows[WORD]["section_path"] == ["Downloads", "Loan form"]
 
 
+def test_a_files_date_reaches_its_passages(corpus):
+    index = json.loads((corpus / "_files" / "index.json").read_text())
+    index[0]["published_date"] = "2019-03-01"
+    (corpus / "_files" / "index.json").write_text(json.dumps(index))
+    combine.run(corpus)
+    chunks = chunk_document(CleanDocument.from_dict(_read(corpus)[PDF]))
+    assert chunks and {c.published for c in chunks} == {"2019-03-01"}
+
+
+@pytest.mark.parametrize("days, expected", [
+    (("2019-03-01", "2026-12-20"), "2026-12-20"),
+    (("2019-03-01", ""), ""),
+])
+def test_a_text_posted_twice_is_as_new_as_its_newest_copy(days, expected):
+    docs = [
+        CleanDocument.from_dict(_doc(f"{SITE}/{n}", "Same", meta={"published": day}))
+        for n, day in enumerate(days)
+    ]
+    (kept,), _ = combine._drop_duplicates(docs)
+    assert kept.meta["published"] == expected
+
+
 def test_report_accounts_for_everything_left_out(corpus):
     report = combine.run(corpus)
     assert report["files_without_text_by_reason"] == {"no extracted text": 1, "not downloaded": 1}
@@ -230,6 +252,15 @@ def test_file_list_skips_nocs_and_a_newer_reading_is_titled_from_the_site(corpus
     assert (row["text"], row["title"]) == ("Read again", "Exam routine")
     assert row["meta"]["published_date"] == "2026-01-02"
     assert report["passport_nocs_withheld"] == [WORD]
+
+
+def test_it_says_when_only_the_older_text_of_the_files_is_there(corpus, caplog):
+    combine.run(corpus)
+    assert f"no {combine.REREAD_FILES}" in caplog.text
+    caplog.clear()
+    write_jsonl(corpus / combine.REREAD_FILES, [_doc(PDF, "Read again")])
+    combine.run(corpus)
+    assert combine.REREAD_FILES not in caplog.text
 
 
 def test_a_file_the_index_marks_as_withheld_is_left_out(corpus, tmp_path):

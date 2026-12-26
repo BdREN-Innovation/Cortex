@@ -369,6 +369,27 @@ def test_new_settings_are_applied_without_embedding_known_text_again(
     assert len(embedder.asked) == 1
 
 
+def test_titles_are_embedded_too_when_the_config_says_so(crawls, update, live, embedder):
+    crawls.run({"/fees": FEES})
+    update({"embed_titles": True})
+    assert [text.split("\n")[0] for text in embedder.asked] == ["/fees"]
+    assert not texts(live).startswith("/fees")  # for the search only, not shown
+
+    embedder.asked.clear()
+    update({"embed_titles": True})  # nothing new, and the vectors stay known
+    update({"embed_titles": True, "hybrid_candidate_k": 50})
+    assert embedder.asked == []
+
+
+def test_a_live_index_is_searched_by_word_and_by_meaning(crawls, update, live):
+    crawls.run({"/fees": FEES, "/exams": EXAMS})
+    settings = {"retrieval_mode": "hybrid", "english_search": True, "embed_titles": True}
+    update({**settings, "hybrid_candidate_k": 7})
+    found = load_retriever(live)
+    assert isinstance(found, retriever.HybridRetriever) and found.candidate_k == 7
+    assert "Tuition" in ask(live, "tuition")[0]
+
+
 def test_rebuild_reads_everything_again(crawls, update, embedder, monkeypatch):
     crawls.run({"/fees": FEES, "/bus": BUS})
     update()
@@ -406,6 +427,19 @@ def test_qdrant_follows_the_index(crawls, update, live, qdrant, monkeypatch):
     assert [chunk.canonical_url for chunk in sent] == [f"{BASE}/fees"]
     assert set(points(qdrant)) == {"/fees", "/exams"} and "New." in points(qdrant)["/fees"]
     assert "Examination" in ask(live, "Examination")[0]
+
+
+@pytest.mark.parametrize("titles", [True, False])
+def test_vectors_with_or_without_titles_reach_qdrant(crawls, update, live, qdrant, titles):
+    crawls.run({"/fees": FEES, "/exams": EXAMS})
+    update({**QDRANT, "embed_titles": not titles})
+    update({**QDRANT, "embed_titles": titles})
+    index = store.resolve_index(live)
+    ids = [c.chunk_id for c in read_jsonl(index / "chunks.jsonl", Chunk.from_dict)]
+    (collection,) = [c.name for c in qdrant.get_collections().collections]
+    for id, vector in zip(ids, np.load(index / "vectors.npy")):
+        (point,) = qdrant.retrieve(collection, [store._point_id(id)], with_vectors=True)
+        assert np.allclose(point.vector, vector, atol=1e-5)
 
 
 def test_qdrant_is_repaired_after_a_stop_half_way(crawls, update, live, qdrant, monkeypatch):

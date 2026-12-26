@@ -184,7 +184,7 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
-def _past_fetcher(args: argparse.Namespace, name: str):
+def _past_fetcher(args: argparse.Namespace, name: str, boosted):
     """How to fetch older items for a question, if this site may be crawled from here."""
     from engine.knowledge.recent_first import Listed
     from engine.knowledge.retriever import load_retriever
@@ -208,7 +208,8 @@ def _past_fetcher(args: argparse.Namespace, name: str):
         print(f"Fetching {len(wanted)} older item(s) from the site...", file=sys.stderr)
         came = fetch_past(site, wanted, args.data_root)
         # The list anew either way: an item may have turned out to be private.
-        return load_retriever(args.index) if came else None, Listed.beside(args.index, name)
+        fresh = boosted(load_retriever(args.index)) if came else None
+        return fresh, Listed.beside(args.index, name)
 
     return fetch
 
@@ -216,6 +217,7 @@ def _past_fetcher(args: argparse.Namespace, name: str):
 # ── ask ────────────────────────────────────────────────────────────────────
 def cmd_ask(args: argparse.Namespace) -> int:
     from engine.knowledge.graph_answers import GraphAnswers
+    from engine.knowledge.graph_boost import with_boost
     from engine.knowledge.rag import RagConfig
     from engine.knowledge.recent_first import Listed, answer_recent_first
     from engine.knowledge.retriever import SparseRetriever, load_retriever
@@ -228,6 +230,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     payload = dict(payload.get("rag") or payload)
     payload.update(_overrides(provider=args.provider, model=args.model, top_k=args.top_k))
 
+    config = RagConfig.from_dict(payload)
     retriever = load_retriever(args.index) if args.index else None
     graph = GraphAnswers.open(args.graph) if args.graph else None
     if retriever and payload.get("provider", "") in ("", "extractive"):
@@ -239,14 +242,21 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if isinstance(retriever, SparseRetriever):
             # Otherwise any passage with one word of the question would count.
             payload.setdefault("min_coverage", 0.5)
+            config = RagConfig.from_dict(payload)
+
+    def boosted(retriever):
+        if retriever and graph and config.graph_boost:
+            return with_boost(retriever, graph, config.graph_boost)
+        return retriever
+
     listed = Listed.beside(args.index, retriever.university_id) if retriever else None
     result = answer_recent_first(
         args.question,
-        retriever,
-        RagConfig.from_dict(payload),
+        boosted(retriever),
+        config,
         graph=graph,
         listed=listed,
-        fetch=_past_fetcher(args, retriever.university_id) if listed else None,
+        fetch=_past_fetcher(args, retriever.university_id, boosted) if listed else None,
     )
 
     print(f"\n{result.text}\n")
@@ -265,7 +275,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
             print(f"  {item.published or 'no date':<10}  {item.title}")
             print(f"      {item.canonical_url}")
     found = f"{len(result.retrieved_chunk_ids)} chunks retrieved"
-    print(f"\n({result.latency_ms} ms, {'from the graph' if result.provider == 'graph' else found})")
+    if result.provider == "graph":
+        found = "from the graph"
+    print(f"\n({result.latency_ms} ms, {found})")
     return 0
 
 
@@ -274,6 +286,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from engine.evaluation.dataset import load_dataset
     from engine.evaluation.report import write_report
     from engine.evaluation.runner import EvalConfig, run_evaluation
+    from engine.knowledge.graph_answers import GraphAnswers
+    from engine.knowledge.graph_boost import with_boost
     from engine.knowledge.retriever import load_retriever
 
     payload = _load_yaml(args.config) if args.config else {}
@@ -286,6 +300,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     config = EvalConfig.from_dict(payload)
     cases = load_dataset(args.dataset)
     retriever = load_retriever(args.index)
+    if args.graph and config.rag and config.rag.graph_boost:
+        retriever = with_boost(retriever, GraphAnswers.open(args.graph), config.rag.graph_boost)
 
     report = run_evaluation(
         cases,
@@ -397,7 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     ask = sub.add_parser("ask", help="ask the knowledge base a question")
     ask.add_argument("question")
     ask.add_argument("--index", help="path to an index directory")
-    ask.add_argument("--graph", help="a graph.sqlite, for people and department questions")
+    ask.add_argument("--graph", help="a graph.sqlite, for people, departments and file labels")
     ask.add_argument("--sites", default="configs/sites.yaml", help="the site list")
     ask.add_argument(
         "--no-fetch", action="store_true", help="do not download older items a question needs"
@@ -411,6 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate = sub.add_parser("eval", help="score the system against a golden dataset")
     evaluate.add_argument("--dataset", required=True, help="datasets/<site>/golden.v1.yaml")
     evaluate.add_argument("--index", required=True)
+    evaluate.add_argument("--graph", help="a graph.sqlite, for rag.graph_boost")
     evaluate.add_argument("--config", help="configs/eval.yaml")
     evaluate.add_argument("--provider", help="generation provider, overrides the config")
     evaluate.add_argument("--model", help="overrides the config")

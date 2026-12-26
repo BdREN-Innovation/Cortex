@@ -199,6 +199,8 @@ def _label_file(doc: CleanDocument, record: dict) -> CleanDocument:
         "linked_from": record.get("linked_from", []),
         "local_path": record.get("local", ""),
         "published_date": record.get("published_date") or "",
+        # The same, by the name that every site's index keeps it under.
+        "published": record.get("published_date") or "",
     }
     return doc
 
@@ -212,7 +214,10 @@ def is_passport_noc(doc: CleanDocument) -> bool:
 
 
 def _drop_duplicates(docs: list[CleanDocument]) -> tuple[list[CleanDocument], list[dict]]:
-    """Keep one of each identical text, remembering the other addresses."""
+    """Keep one of each identical text, remembering the other addresses.
+
+    It is as new as the newest of them, and has no date if one of them has none.
+    """
     kept: dict[str, CleanDocument] = {}
     dropped = []
     for doc in sorted(docs, key=lambda d: d.canonical_url):
@@ -222,6 +227,9 @@ def _drop_duplicates(docs: list[CleanDocument]) -> tuple[list[CleanDocument], li
                 **first.meta,
                 "also_at": [*first.meta.get("also_at", []), doc.canonical_url],
             }
+            days = [d.meta.get("published") or "" for d in (first, doc)]
+            if any(days):
+                first.meta["published"] = max(days) if all(days) else ""
             dropped.append({"url": doc.canonical_url, "same_text_as": first.canonical_url})
     return list(kept.values()), dropped
 
@@ -290,6 +298,7 @@ def run(out: Path | None = None) -> dict:
 
     text_path = out / REREAD_FILES
     if not text_path.exists():
+        log.warning("no %s: using the older text of the files in documents.jsonl", REREAD_FILES)
         text_path = out / "documents.jsonl"
     extracted = read_jsonl(text_path, factory=CleanDocument.from_dict) if text_path.exists() else []
     files = {

@@ -16,7 +16,6 @@ from __future__ import annotations
 import logging
 import re
 import time
-import unicodedata
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -30,7 +29,7 @@ from engine.knowledge.graph_answers import GraphAnswers
 from engine.knowledge.period import Period, looking_in
 from engine.knowledge.rag import RagConfig, answer
 from engine.knowledge.store import LISTED
-from engine.knowledge.words import QUESTION_WORDS, stem
+from engine.knowledge.words import asked_terms, stem, words
 
 log = logging.getLogger(__name__)
 
@@ -45,17 +44,9 @@ RELATED = 3
 # came, and the list as it is now.
 Fetch = Callable[[list[Chunk]], "tuple[Retriever | None, Listed | None]"]
 
-# Whole words, Bangla vowel signs included, which \w is not.
-_WORD = re.compile(r"[\w\u0981-\u0983\u09bc-\u09cd\u09d7]+")
 _BANGLA = re.compile(r"[\u0980-\u09ff]")
-_BANGLA_QUESTION_WORDS = frozenset(
-    unicodedata.normalize("NFC", word)
-    for word in (
-        "কবে কি কী কে কার কাকে কোথায় কোন কত কেন কখন কিভাবে কীভাবে এর এই ও এবং জন্য থেকে "
-        "আছে হবে হয় হয়েছে করা করতে যাবে পারি আমি আমার বিশ্ববিদ্যালয় বিশ্ববিদ্যালয়ের "
-        "চুয়েট চুয়েটের"
-    ).split()
-)
+# On its own site this says nothing, as in English.
+_UNIVERSITY = frozenset(map(stem, words("বিশ্ববিদ্যালয়")))
 
 
 class Listed:
@@ -65,7 +56,7 @@ class Listed:
         self._items = [
             (item, _words(item.title)) for item in items if item.university_id == university_id
         ]
-        self._ignored = QUESTION_WORDS | _BANGLA_QUESTION_WORDS | {university_id}
+        self._university_id = university_id
 
     @classmethod
     def beside(cls, index: str | Path, university_id: str) -> "Listed | None":
@@ -75,22 +66,22 @@ class Listed:
             return None
         return cls(list(read_jsonl(path, factory=Chunk.from_dict)), university_id)
 
-    def matching(self, question: str) -> list[Chunk]:
-        """Best first; of equally good titles the newest."""
-        asked = _words(question) - self._ignored
+    def matching(self, *wordings: str) -> list[Chunk]:
+        """Best first by any wording of the question; of equally good titles the newest."""
+        asked = [set(asked_terms(w, self._university_id)) - _UNIVERSITY for w in wordings]
+        asked = [terms for terms in asked if terms]
         if not asked:
             return []
         good = []
         for item, title in self._items:
-            share = sum(_is_in(word, title) for word in asked) / len(asked)
+            share = max(sum(_is_in(w, title) for w in terms) / len(terms) for terms in asked)
             if share > MIN_TITLE:
                 good.append((share, item.published, item.chunk_id, item))
         return [item for *_, item in sorted(good, key=lambda row: row[:3], reverse=True)]
 
 
 def _words(text: str) -> set[str]:
-    text = _digits(unicodedata.normalize("NFC", text)).lower()
-    return {stem(word) for word in _WORD.findall(text)}
+    return {stem(word) for word in words(text)}
 
 
 def _is_in(word: str, title: set[str]) -> bool:
@@ -164,18 +155,21 @@ def answer_recent_first(
     recent, past = Period(since), Period(since, past=True)
     searches: list[list[str]] = []
     usage: dict = {}
+    translations: dict[str, str] = {}
 
     def ask(source: Retriever, period: Period | None, graph: GraphAnswers | None = None) -> Answer:
         nonlocal usage
         with looking_in(period):
-            result = answer(question, source, config, graph=graph)
+            result = answer(question, source, config, graph=graph, translations=translations)
         searches.append(result.retrieved_chunk_ids)
         usage = _add_up(usage, result.usage)
         return result
 
     # Without a model or a minimum, one shared word counts as an answer, and the
-    # past would never get its turn.
-    never_refuses = (config.provider or "extractive") == "extractive" and not config.min_coverage
+    # past would never get its turn. Search by meaning always finds something, and
+    # in a hybrid index the minimum does not apply to it.
+    no_minimum = not config.min_coverage or hasattr(retriever, "candidates")
+    never_refuses = (config.provider or "extractive") == "extractive" and no_minimum
     everything = never_refuses or _names_earlier_year(question, since)
     result = ask(retriever, None if everything else recent, graph)
     if result.refused and not everything:
@@ -183,12 +177,13 @@ def answer_recent_first(
         result = ask(retriever, past)
 
     if result.refused and listed:
-        items = listed.matching(question)
+        wordings = [question, *translations.values()]
+        items = listed.matching(*wordings)
         now = datetime.now(timezone.utc).isoformat()
         wanted = [item for item in items if _can_be_asked_for(item, now)][:FETCH_AT_ONCE]
         if wanted and fetch:
             fresh, listed = fetch(wanted)
-            items = listed.matching(question) if listed else []
+            items = listed.matching(*wordings) if listed else []
             if fresh:
                 dated = all(item.published for item in wanted)
                 result = ask(fresh, past if dated else None)
