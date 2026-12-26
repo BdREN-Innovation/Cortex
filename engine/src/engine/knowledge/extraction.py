@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -26,13 +27,19 @@ class Extracted:
     tables: list[dict] = field(default_factory=list)
 
 
+def _cell(value: object) -> str:
+    text = " ".join(str("" if value is None else value).replace("|", "\\|").split())
+    # Dashes alone would read as the line under the headings.
+    return "–" if re.fullmatch(r":?-{3,}:?", text) else text
+
+
 def rows_to_markdown(rows: list[list[str]]) -> str:
     if not rows:
         return ""
     width = max(len(r) for r in rows)
     norm = []
     for r in rows:
-        cells = ["" if c is None else str(c).replace("|", "\\|").replace("\n", " ").strip() for c in r]
+        cells = [_cell(c) for c in r]
         cells += [""] * (width - len(cells))
         norm.append(cells)
     header, *body = norm

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
@@ -125,7 +127,7 @@ def ask(monkeypatch):
             body = {"choices": [{"message": {"content": reply}, "finish_reason": finish}]}
             return httpx.Response(200, json=body, request=httpx.Request("POST", url))
 
-        monkeypatch.setattr(httpx, "post", post)
+        monkeypatch.setattr(rag, "_http", lambda: SimpleNamespace(post=post))
         chunks = [_chunk(id, f"seats {id}") for id in ("a", "b", "c")]
         config = RagConfig(provider="openai-compatible", model="m")
         return answer("seats", Fixed(*chunks), config), sent
@@ -142,7 +144,8 @@ def test_only_cited_passages_are_listed_and_numbers_follow_them(ask):
 
 
 @pytest.mark.parametrize(
-    "reply", ["Thirty.", "Thirty [9].", "", REFUSAL_TEXT, f"{REFUSAL_TEXT} But see [1]."]
+    "reply",
+    ["Thirty.", "Thirty [9].", "", "[1]", "[1][2]\n", REFUSAL_TEXT, f"{REFUSAL_TEXT} But see [1]."],
 )
 def test_an_answer_without_a_source_is_a_refusal(ask, reply):
     found, _ = ask(reply)

@@ -41,5 +41,4 @@ dimensions: 0
 # Re-indexing costs an API call per chunk, so change these deliberately.
 chunk:
   target_tokens: 350
-  overlap_tokens: 60
   min_tokens: 40

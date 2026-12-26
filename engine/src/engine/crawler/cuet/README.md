@@ -152,7 +152,7 @@ python -m engine.crawler.cuet --stage merge
 | `merge` | Shards to `documents.jsonl`, `pages.jsonl`, `manifest.json` | no |
 | `file-list` | The downloaded files to read, without passport NOCs, to `_files/pages.jsonl`. Then `engine extract --run corpus/cuet/_files --config configs/extract.cuet.yaml --out corpus/cuet/documents.files.jsonl` | no |
 | `combine` | Web pages plus extracted file text to `documents.combined.jsonl`, labelled | no |
-| `graph` | People, departments and faculties from the combined web pages to `graph.sqlite`, each fact with its page and quote; `graph.report.json` lists what the site leaves unanswered | no |
+| `graph` | People, departments, faculties and downloaded files (type, date, department, by rules) to `graph.sqlite`, each fact with its page and quote; `graph.report.json` lists what the site leaves unanswered | no |
 | `capture` | Render the residual pages. `--section` selects | yes, browser |
 | `files` | Download the linked PDFs | yes |
 | `audit` | Re-derive the endpoint list from the live JS bundles | yes |

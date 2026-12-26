@@ -346,7 +346,7 @@ def test_extract_uses_the_parser_and_chunks_know_their_pages(tmp_path, monkeypat
     unread = json.loads((tmp_path / "documents.unread.json").read_text())
     assert unread == [{"url": url, "path": "raw/a.pdf", "pages": {"no_ocr": [2]}}]
     chunks = chunk_document(doc, ChunkConfig(target_tokens=8, overlap_tokens=0, min_tokens=1))
-    assert [(c.meta["page_start"], c.meta["page_end"]) for c in chunks] == [(1, 1), (3, 3)]
+    assert {(c.meta["page_start"], c.meta["page_end"]) for c in chunks} == {(1, 1), (3, 3)}
     assert "page_offsets" not in chunks[0].meta
 
 

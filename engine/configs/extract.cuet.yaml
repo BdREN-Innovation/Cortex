@@ -1,3 +1,6 @@
+# Needs LibreOffice (most of the Word files are .doc), and DOCLING_URL and
+# DOCLING_API_KEY in engine/.env.
+#
 # uv run python -m engine.crawler.cuet --stage file-list
 # uv run engine extract --run corpus/cuet/_files --config configs/extract.cuet.yaml \
 #   --out corpus/cuet/documents.files.jsonl

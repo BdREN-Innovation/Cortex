@@ -474,7 +474,8 @@ cd engine && cp .env.example .env      # then fill in
 The project fixes two things and leaves the rest open:
 
 - **Embeddings come from a hosted API.** Nothing runs a model locally — the
-  machines are 8 GB with no GPU. Which provider and which model are open.
+  machines are 8 GB with no GPU. Which provider and which model are open. The one
+  exception is BGE-M3 on our own server (`configs/index.cuet.hybrid.yaml`).
 - **Qdrant Cloud is the vector store target.** How you get there, and whether
   you build something simpler to develop against first, is open.
 

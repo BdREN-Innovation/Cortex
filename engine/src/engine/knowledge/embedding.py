@@ -54,7 +54,9 @@ TEAM B OWNS THIS FILE.
 from __future__ import annotations
 
 import logging
+import os
 import time
+from pathlib import Path
 from typing import Protocol
 
 from dotenv import load_dotenv
@@ -170,6 +172,9 @@ class OpenAIEmbedder:
         return [item.embedding for item in resp.data]
 
 
+COHERE_MODEL = "embed-multilingual-v3.0"
+
+
 class CohereEmbedder:
     """Cohere's embeddings endpoint.
 
@@ -185,7 +190,7 @@ class CohereEmbedder:
     about, it's an intentional part of how this specific model works.
     """
 
-    def __init__(self, model: str = "embed-multilingual-v3.0", batch_size: int = 96, max_retries: int = 5):
+    def __init__(self, model: str = COHERE_MODEL, batch_size: int = 96, max_retries: int = 5):
         try:
             import cohere
         except ImportError as e:
@@ -318,6 +323,73 @@ class GeminiEmbedder:
         return rows
 
 
+class BgeM3Embedder:
+    """BGE-M3 on this machine's processor. No key, and no text leaves the machine.
+
+    The exception to "embeddings come from a hosted API": for a server of our own,
+    not a laptop. It takes about 3.5 GB of memory. A question takes about 0.1 s on 8
+    cores, and CUET's 8,500 passages took about two hours, once.
+
+    Needs the model's files in the directory BGE_M3_DIR names. Fetch them with
+    `scripts/get_bge_m3.sh <directory>`. Unlike Cohere and Voyage, a question and a
+    passage are embedded the same way.
+    """
+
+    MAX_TOKENS = 1024
+    PAD, END = 1, 2  # token numbers fixed by the model's vocabulary
+
+    def __init__(self, model: str = "BAAI/bge-m3", batch_size: int = 8):
+        try:
+            import onnxruntime
+            from tokenizers import Tokenizer
+        except ImportError as e:
+            raise ImportError("BgeM3Embedder needs onnxruntime: run `uv sync --extra bge`") from e
+
+        folder = os.environ.get("BGE_M3_DIR", "").strip()
+        if not folder or not (Path(folder) / "model.onnx").is_file():
+            raise ValueError(
+                f"BGE-M3 is not in BGE_M3_DIR ({folder or 'not set'}). Fetch it with "
+                "`scripts/get_bge_m3.sh <directory>` and set BGE_M3_DIR in engine/.env."
+            )
+        if model != "BAAI/bge-m3":
+            # Its vectors would be filed under, and mixed with, another model's.
+            raise ValueError(f"embedding_provider bge-m3 runs only BAAI/bge-m3, not {model!r}")
+        self.name = model
+        self.batch_size = batch_size
+        self.dimensions = 1024
+        self._tokenizer = Tokenizer.from_file(str(Path(folder) / "tokenizer.json"))
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = min(8, os.cpu_count() or 1)
+        self._session = onnxruntime.InferenceSession(
+            str(Path(folder) / "model.onnx"), options, providers=["CPUExecutionProvider"]
+        )
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        rows = np.zeros((len(texts), self.dimensions), dtype=np.float32)
+        # Texts of like length together, because a batch costs as much as its longest.
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        for start in range(0, len(order), self.batch_size):
+            batch = order[start : start + self.batch_size]
+            rows[batch] = self._call([texts[i] for i in batch])
+        return normalise(rows)
+
+    def _call(self, batch: list[str]) -> np.ndarray:
+        tokens = [encoded.ids for encoded in self._tokenizer.encode_batch(batch)]
+        tokens = [
+            ids if len(ids) <= self.MAX_TOKENS else ids[: self.MAX_TOKENS - 1] + [self.END]
+            for ids in tokens
+        ]
+        width = max(len(ids) for ids in tokens)
+        ids = np.full((len(tokens), width), self.PAD, dtype=np.int64)
+        mask = np.zeros_like(ids)
+        for row, found in enumerate(tokens):
+            ids[row, : len(found)] = found
+            mask[row, : len(found)] = 1
+        return self._session.run(
+            ["sentence_embedding"], {"input_ids": ids, "attention_mask": mask}
+        )[0]
+
+
 def build_embedder(provider: str = "", model: str = "", dimensions: int = 0) -> Embedder:
     """Map the `embedding_provider:` string in an index config to one of yours.
 
@@ -334,6 +406,9 @@ def build_embedder(provider: str = "", model: str = "", dimensions: int = 0) -> 
         return VoyageEmbedder(model=model) if model else VoyageEmbedder()
     if provider == "gemini":
         return GeminiEmbedder(model=model) if model else GeminiEmbedder()
+    if provider == "bge-m3":
+        return BgeM3Embedder(model=model) if model else BgeM3Embedder()
     raise ValueError(
-        f"Unknown embedding_provider: {provider!r}. Supported: 'openai', 'cohere', 'voyage', 'gemini'."
+        f"Unknown embedding_provider: {provider!r}. Supported: "
+        "'openai', 'cohere', 'voyage', 'gemini', 'bge-m3'."
     )

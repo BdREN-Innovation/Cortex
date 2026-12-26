@@ -232,6 +232,15 @@ def test_file_list_skips_nocs_and_a_newer_reading_is_titled_from_the_site(corpus
     assert report["passport_nocs_withheld"] == [WORD]
 
 
+def test_it_says_when_only_the_older_text_of_the_files_is_there(corpus, caplog):
+    combine.run(corpus)
+    assert f"no {combine.REREAD_FILES}" in caplog.text
+    caplog.clear()
+    write_jsonl(corpus / combine.REREAD_FILES, [_doc(PDF, "Read again")])
+    combine.run(corpus)
+    assert combine.REREAD_FILES not in caplog.text
+
+
 def test_a_file_the_index_marks_as_withheld_is_left_out(corpus, tmp_path):
     path = tmp_path / "_files" / "index.json"
     index = json.loads(path.read_text())

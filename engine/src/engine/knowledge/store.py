@@ -165,10 +165,12 @@ class NumpyStore:
         self._chunks: dict[str, Chunk] = {}
         self._vectors: dict[str, np.ndarray] = {}
         self._dim: int | None = None
+        self._matrix: np.ndarray | None = None  # all vectors, made at the first search
 
     def add(self, chunks: list[Chunk], vectors: np.ndarray) -> None:
         _validate_add(chunks, vectors, self._dim)
         self._dim = vectors.shape[1]
+        self._matrix = None
         for chunk, vector in zip(chunks, vectors):
             if chunk.chunk_id not in self._chunks:
                 self._ids.append(chunk.chunk_id)
@@ -182,8 +184,9 @@ class NumpyStore:
         norm = np.linalg.norm(query)
         if norm > 0:
             query = query / norm  # defensive: the caller should already normalise
-        matrix = np.stack([self._vectors[cid] for cid in self._ids])
-        scores = matrix @ query
+        if self._matrix is None:
+            self._matrix = np.stack([self._vectors[cid] for cid in self._ids])
+        scores = self._matrix @ query
         top_k = max(0, min(top_k, len(self._ids)))
         order = np.argsort(-scores)[:top_k]
         return [(self._chunks[self._ids[i]], float(scores[i])) for i in order]

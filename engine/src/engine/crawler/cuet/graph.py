@@ -1,4 +1,4 @@
-"""Build CUET's graph of people, departments and faculties from its web pages.
+"""Build CUET's graph of people, departments, faculties and files.
 
 Reads `documents.combined.jsonl` and writes `graph.sqlite` and
 `graph.report.json`. No model is involved: the pages state these facts in fixed
@@ -9,6 +9,7 @@ places, so they are parsed, and whatever cannot be resolved is reported.
     person HEADS (department|faculty|institute)
 
 Institutes are here only because some people name one as their department.
+Downloaded files are added by `graph_files`, which has their part of the schema.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from engine.contracts.documents import CleanDocument
 from engine.contracts.jsonio import read_jsonl
 from engine.knowledge.graph import Graph, Source
 
-from . import combine, config
+from . import combine, config, graph_files
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +107,7 @@ def build(documents: list[CleanDocument]) -> tuple[Graph, dict[str, list[str]]]:
     """The graph, and what the pages left unanswered or disagree about."""
     # The main site only: the alumni site has a home page and an /about too.
     host = urlsplit(config.SITE).netloc
+    everything = documents
     documents = [
         doc
         for doc in documents
@@ -197,7 +199,9 @@ def build(documents: list[CleanDocument]) -> tuple[Graph, dict[str, list[str]]]:
         if key == "position" and person not in heads.values():
             gaps["position_without_unit"].append(f"{graph.entities[person][1]}: {value}")
 
-    if problems := graph.check(documents):
+    gaps |= graph_files.add_files(graph, everything)
+
+    if problems := graph.check(everything):
         raise ValueError(f"{len(problems)} unsupported fact(s):\n  " + "\n  ".join(problems[:10]))
     return graph, gaps
 

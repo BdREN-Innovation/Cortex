@@ -33,7 +33,7 @@ pages.jsonl ─▶ extract ─▶ documents.jsonl ─▶ index ─▶ Qdrant ─
 | 2 | `pdf.py` | PDF bytes → text | — |
 | 3 | `parsers.py` | Pick the PDF engine behind one interface | 5 |
 | 4 | `documents.py` | `pages.jsonl` → `documents.jsonl` | 5 |
-| 5 | `chunking.py` | Documents → overlapping chunks | 2 |
+| 5 | `chunking.py` | Documents → chunks, with headings and column names | 2 |
 | 6 | `embedding.py` | Text → vectors | 2 |
 | 7 | `store.py` | Vectors → NumPy, then Qdrant | 1 |
 | 8 | `indexer.py` | Chain 5–7, write `index_meta.json` | — |
@@ -163,7 +163,8 @@ should shape your choices rather than surprise you later:
 
 Embeddings come from a hosted API — nothing runs a model locally, because you
 are on 8 GB laptops without GPUs. Which provider and which model are still
-entirely your call.
+entirely your call. The one exception is BGE-M3 on our own server, which keeps
+CUET's text and people's questions in house (`configs/index.cuet.hybrid.yaml`).
 
 ---
 

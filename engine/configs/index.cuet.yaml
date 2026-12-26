@@ -1,5 +1,5 @@
-# CUET's web pages, for `engine ask`. PDFs and Word files are left out until
-# they can be read reliably (configs/extract.cuet.yaml).
+# CUET's web pages, for `engine ask`. Its PDFs and Word files are only in
+# index.cuet.hybrid.yaml.
 #
 #   python -m engine.crawler.cuet --stage combine
 #   engine index --documents corpus/cuet/documents.combined.jsonl --config configs/index.cuet.yaml
@@ -7,9 +7,8 @@
 site: cuet
 file_types: ["html"]
 
-# Keyword search: runs offline and needs no keys. To add search by meaning, set
-# this to "hybrid", put COHERE_API_KEY, QDRANT_URL and QDRANT_API_KEY in
-# engine/.env, and rebuild. The settings below are ready for that.
+# Keyword search: runs offline and needs no keys or model. On a server, use
+# index.cuet.hybrid.yaml instead: it adds the files and search by meaning.
 retrieval_mode: "sparse"
 english_search: true                # match titles and plurals; ignore "what", "how many"
 
@@ -22,5 +21,4 @@ dimensions: 0
 
 chunk:
   target_tokens: 350
-  overlap_tokens: 60
   min_tokens: 40

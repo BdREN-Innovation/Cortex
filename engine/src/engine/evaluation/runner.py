@@ -101,18 +101,25 @@ def _cited_doc_ids(answer) -> list[str]:
 
 
 class _RecordingRetriever:
-    """Wraps a retriever and remembers what it returned for the last query."""
+    """Wraps a retriever and remembers what it returned. One question may be
+    searched for more than once, so the answer says in which order it counts."""
 
     def __init__(self, inner):
         self._inner = inner
-        self.last = []
+        self.seen = {}
 
     def retrieve(self, query, top_k=5):
-        self.last = list(self._inner.retrieve(query, top_k=top_k))
-        return self.last
+        return self._note(self._inner.retrieve(query, top_k=top_k))
+
+    def _note(self, chunks):
+        self.seen.update((chunk.chunk_id, chunk) for chunk in chunks)
+        return chunks
 
     def __getattr__(self, name):
-        return getattr(self._inner, name)
+        found = getattr(self._inner, name)
+        if name == "candidates":  # a hybrid retriever's two lists
+            return lambda *args, **kwargs: tuple(map(self._note, found(*args, **kwargs)))
+        return found
 
 
 def score_case(case: EvalCase, retriever: Retriever, config: EvalConfig | None = None) -> EvalResult:
@@ -128,7 +135,9 @@ def score_case(case: EvalCase, retriever: Retriever, config: EvalConfig | None =
         latency_ms = int((time.monotonic() - start) * 1000)
 
         # What the retriever actually returned, not what the answer cited.
-        retrieved_chunks = recorder.last[: config.top_k]
+        retrieved_chunks = [
+            recorder.seen[id] for id in result_answer.retrieved_chunk_ids if id in recorder.seen
+        ][: config.top_k]
         retrieved_doc_ids = list(dict.fromkeys(c.doc_id for c in retrieved_chunks))
         cited_doc_ids = _cited_doc_ids(result_answer)
 

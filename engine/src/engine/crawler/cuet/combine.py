@@ -290,6 +290,7 @@ def run(out: Path | None = None) -> dict:
 
     text_path = out / REREAD_FILES
     if not text_path.exists():
+        log.warning("no %s: using the older text of the files in documents.jsonl", REREAD_FILES)
         text_path = out / "documents.jsonl"
     extracted = read_jsonl(text_path, factory=CleanDocument.from_dict) if text_path.exists() else []
     files = {

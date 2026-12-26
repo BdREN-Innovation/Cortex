@@ -23,14 +23,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from engine.contracts.documents import CleanDocument
+import numpy as np
+
+from engine.contracts.documents import Chunk, CleanDocument
 from engine.contracts.jsonio import read_jsonl, write_jsonl
-from engine.knowledge.chunking import ChunkConfig, chunk_documents
-from engine.knowledge.embedding import build_embedder
+from engine.knowledge.chunking import ChunkConfig, chunk_documents, tokenizer_for
+from engine.knowledge.embedding import COHERE_MODEL, Embedder, build_embedder
 from engine.knowledge.store import SPARSE_ONLY, IndexMeta, build_store, save_index_meta
 
 log = logging.getLogger(__name__)
@@ -60,15 +64,26 @@ class IndexConfig:
     english_search: bool = False
     # Index only documents of these file types ("html", "pdf", ...). Empty: all.
     file_types: list[str] = field(default_factory=list)
+    # Give the embedder a passage's page title too. A passage from the middle of a
+    # notice often does not say what the notice is about.
+    embed_titles: bool = False
+    # How many results of each kind a hybrid search fuses. 0 leaves it to load_retriever.
+    hybrid_candidate_k: int = 0
 
     @classmethod
     def from_dict(cls, payload: dict) -> "IndexConfig":
         """The nested `chunk:` block becomes a ChunkConfig."""
         chunk_payload = payload.get("chunk") or {}
+        # Keyword search embeds nothing, so no model's limit applies.
+        embeds = payload.get("retrieval_mode") != "sparse"
+        embedding_model = payload.get("embedding_model") or ""
+        if not embedding_model and payload.get("embedding_provider") == "cohere":
+            embedding_model = COHERE_MODEL
+        tokenizer = tokenizer_for(embedding_model) if embeds else ""
         chunk_config = ChunkConfig(
             target_tokens=chunk_payload.get("target_tokens", 350),
-            overlap_tokens=chunk_payload.get("overlap_tokens", 60),
             min_tokens=chunk_payload.get("min_tokens", 40),
+            tokenizer=chunk_payload.get("tokenizer") or tokenizer,
         )
         return cls(
             site=payload.get("site", "default"),
@@ -82,6 +97,8 @@ class IndexConfig:
             retrieval_mode=payload.get("retrieval_mode") or "",
             english_search=bool(payload.get("english_search", False)),
             file_types=list(payload.get("file_types") or []),
+            embed_titles=bool(payload.get("embed_titles", False)),
+            hybrid_candidate_k=int(payload.get("hybrid_candidate_k") or 0),
         )
 
 
@@ -100,11 +117,56 @@ def _default_index_id(config: IndexConfig, documents_path: str | Path) -> str:
         "documents_path": str(Path(documents_path).resolve()),
     }
     # Only when used, so indexes built before these settings keep their ids.
-    for key in ("retrieval_mode", "english_search", "file_types"):
+    for key in (
+        "retrieval_mode",
+        "english_search",
+        "file_types",
+        "embed_titles",
+        "hybrid_candidate_k",
+    ):
         if value := getattr(config, key):
             fingerprint[key] = value
     payload = json.dumps(fingerprint, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+# Passages embedded between two saves.
+_SAVE_EVERY = 96
+
+
+def _embed(chunks: list[Chunk], embedder: Embedder, titles: bool, cache: Path) -> np.ndarray:
+    """One vector per chunk, embedding only text that this embedder has not seen.
+
+    Vectors are kept in `cache` as they are made. Embedding takes money or, on our
+    own machine, over an hour, so neither a new crawl nor a stopped run should have
+    to start again.
+    """
+    texts = [f"{chunk.title}\n{chunk.text}" if titles else chunk.text for chunk in chunks]
+    keys = [hashlib.sha256(f"{embedder.name}\0{text}".encode()).hexdigest() for text in texts]
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(cache)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, body BLOB)")
+        known = {}
+        for key in dict.fromkeys(keys):
+            if row := db.execute("SELECT body FROM vectors WHERE key = ?", (key,)).fetchone():
+                known[key] = np.frombuffer(row[0], dtype=np.float32)
+        new = {key: text for key, text in zip(keys, texts) if key not in known}
+        # Short ones first: texts of like length embed faster together.
+        todo = sorted(new, key=lambda key: len(new[key]))
+        log.info("embedding %d passage(s), %d already done", len(todo), len(known))
+        for start in range(0, len(todo), _SAVE_EVERY):
+            batch = todo[start : start + _SAVE_EVERY]
+            rows = np.asarray(embedder.embed([new[key] for key in batch]), dtype=np.float32)
+            if rows.shape != (len(batch), embedder.dimensions) or not np.isfinite(rows).all():
+                raise ValueError(f"the embedder returned {rows.shape} for {len(batch)} texts")
+            known.update(zip(batch, rows))
+            with db:
+                db.executemany(
+                    "INSERT OR REPLACE INTO vectors VALUES (?, ?)",
+                    [(key, row.tobytes()) for key, row in zip(batch, rows)],
+                )
+            log.info("embedded %d of %d", start + len(batch), len(todo))
+    return np.stack([known[key] for key in keys])
 
 
 def build_index(
@@ -166,7 +228,8 @@ def build_index(
             model=config.embedding_model,
             dimensions=config.dimensions,
         )
-        vectors = embedder.embed([chunk.text for chunk in chunks])
+        cache = Path(out_root) / "index" / config.site / "vectors.db"
+        vectors = _embed(chunks, embedder, config.embed_titles, cache)
 
     resolved_id = index_id or _default_index_id(config, documents_path)
     index_dir = Path(out_root) / "index" / config.site / resolved_id
