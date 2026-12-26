@@ -1,7 +1,8 @@
 # Cortex
 
-Give it a URL. It crawls the site, cleans and chunks what it finds, embeds it
-into a vector database, and answers questions about it with citations.
+Give it a university's web address. Cortex crawls the site, builds a searchable
+knowledge base from its pages and files, keeps that up to date in the background,
+and answers questions about it with citations.
 
 > [!IMPORTANT]
 > **Install Git LFS before you clone or pull.** All scraped data (CUET's PDFs,
@@ -19,25 +20,53 @@ into a vector database, and answers questions about it with citations.
 > What each zip holds is in [engine/crawl-archives/README.md](engine/crawl-archives/README.md),
 > and the full data guide is [DATA_GUIDE.md](DATA_GUIDE.md).
 
-The first two targets are **cuet.ac.bd** and **bdren.net.bd**.
+### What it does
+
+- **One crawler for every site.** It starts from just a URL, opens pages in a real
+  browser when they need one, and needs a config only where a site is unusual.
+- **Reads files too:** PDF and Word, including tables and, with Tesseract, scans.
+  Old Word files (.doc) need LibreOffice; Excel and PowerPoint need Docling.
+- **Stays up to date.** Pages that change often are checked every few hours, the whole
+  site every week. Only what changed is read and indexed again.
+- **Keeps every version** of a page, with its dates, so an answer can be traced back.
+- **Answers from recent items first,** and looks in older ones when those have no answer.
+- **Cites its sources,** and says so when it does not know.
+- **For CUET also:** a knowledge graph of people, departments and files, and an optional
+  search by meaning as well as by word, in English and Bangla.
+
+### The sites
+
+These have an index config, so `engine watch` can keep them searchable:
+
+| Site | In `configs/sites.yaml` | Search index |
+|---|---|---|
+| cuet.ac.bd | on | by word, web pages. Optional: by word and meaning, with files (`index.cuet.hybrid.yaml`) |
+| bdren.net.bd | on | by meaning: Cohere and Qdrant Cloud |
+| brur.ac.bd | off until the university agrees | by word, pages and files |
+| cmu.edu.bd | off until the university agrees | by word, pages and files |
+| rmstu.ac.bd | off until the university agrees | by word, pages and files |
+
+UIU, BUBT, Green and Daffodil are listed too, for crawling only, and are off.
+
+### How it fits together
 
 ```
-   a URL
+ configs/sites.yaml                         engine watch: runs each step on schedule
      │
      ▼
-  ┌────────┐   pages.jsonl   ┌─────────┐  documents.jsonl  ┌────────┐
-  │ crawl  │ ──────────────▶ │ extract │ ────────────────▶ │ index  │ ──▶ Qdrant
-  └────────┘   raw bytes     └─────────┘   clean text      └────────┘        │
-    Team A                     Team B                        Team B          │
-                                                                             │
-                                   ┌─────────────────────────────────────────┘
-                                   ▼
-                             ┌──────────┐                   ┌──────────┐
-                             │   ask    │                   │   eval   │
-                             └──────────┘                   └──────────┘
-                       answer + citations                    scorecard
-                             Team B                            Team C
+ ┌────────┐  pages.jsonl   ┌─────────┐   clean text   ┌────────────┐
+ │ crawl  │ ─────────────▶ │ extract │ ─────────────▶ │ live index │  data/index/<site>/live
+ └────────┘  raw bytes,    └─────────┘                └────────────┘
+   Team A    versions        Team B                     Team B │
+                                                               ▼
+                       CUET's knowledge graph ──────────▶ ┌─────────┐      ┌────────┐
+                       (graph.sqlite, optional)           │   ask   │      │  eval  │
+                                                          └─────────┘      └────────┘
+                                                      answer + citations   scorecard
+                                                            Team B           Team C
 ```
+
+`crawl`, `extract` and `index` can also be run one at a time, for experiments.
 
 > To keep university sites indexed on a server, go to
 > [Run it on a server](#run-it-on-a-server).
@@ -78,18 +107,15 @@ That single command:
 - installs every dependency at the **exact version pinned in `uv.lock`**
 - adds the `dev` extra (black, flake8)
 
-The scaffold deliberately ships with almost nothing — PyYAML and numpy, because
-the given code uses them. **No library is prescribed anywhere in this project.**
-Which HTTP client, which HTML parser, which PDF library, which embeddings
-provider: those are the engineering judgements the teams are here to make. §2
-covers how to add what you settle on and keep everyone in sync.
-
 ### Check it worked
 
 ```bash
-uv run python scripts/progress.py     # 0/54 — this is the assignment
-uv run engine --help                  # the CLI wiring is already in place
+uv run engine --help
+uv run playwright install chromium      # the crawler's browser, once
+uv run pytest -q                        # a few minutes; no keys needed
 ```
+
+To try the whole chain with no network and no keys, see [Commands](#7-commands).
 
 ### Run it on a server
 
@@ -113,7 +139,7 @@ Without `tesseract-ocr-ben`, Bangla scans are left out.
 | The indexes of BRUR, CMU and RMSTU (keyword search, web pages and files) | nothing |
 | CUET's index by word and by meaning, with its files (`configs/index.cuet.hybrid.yaml`) | `BGE_M3_DIR`; that file says how to set it up |
 | BdREN's index | `COHERE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY` |
-| Answers about CUET (`configs/eval.cuet.yaml`) | `LLM_URL`, and `LLM_API_KEY` if that server wants one |
+| Answers about CUET, BRUR, CMU and RMSTU (`configs/eval.<site>.yaml`) | `LLM_URL`, and `LLM_API_KEY` if that server wants one |
 | Answers about BdREN (`configs/eval.bdren.yaml`) | the keys of its index, and `GEMINI_API_KEY` |
 
 BRUR, CMU and RMSTU are off in `configs/sites.yaml`: set `enabled: true` once each
@@ -163,7 +189,8 @@ uv run playwright install --with-deps chromium
 sudo systemctl restart cortex
 ```
 
-If a site uses `index.cuet.hybrid.yaml`, write `uv sync --frozen --extra bge` both here and
+To switch CUET to search by word and meaning, set `index: index.cuet.hybrid.yaml` for it in
+`configs/sites.yaml`. Then write `uv sync --frozen --extra bge` both here and
 at the start: without `--extra bge`, `uv sync` removes what runs its model.
 
 `engine status` exits with 1 when a job failed, is late, or needs a person, so any
@@ -173,7 +200,7 @@ nowhere else. Use one machine per `data/` folder.
 
 ### Scraped Data & Corpus Guide
 
-For a complete map of all scraped datasets (CUET, BUBT, BDREN, Green University), their directory structures, and usage instructions for the embedding and knowledge pipeline, see the **[Cortex Data Inventory & Guide](DATA_GUIDE.md)**.
+For a map of the scraped datasets (CUET, BUBT, BDREN, Green University), their directory structures, and usage instructions for the embedding and knowledge pipeline, see the **[Cortex Data Inventory & Guide](DATA_GUIDE.md)**.
 
 ### Restore the heavy data
 
@@ -182,9 +209,17 @@ loose files. Each website's are committed as **one zip** in
 `engine/crawl-archives/`, stored with [Git LFS](https://git-lfs.com). Install
 Git LFS before you clone, then:
 
-```powershell
+```bash
 git lfs install
 git lfs pull
+
+# macOS / Linux
+unzip engine/crawl-archives/cuet.zip -d engine/corpus
+unzip engine/crawl-archives/bubt.zip -d engine/data/sites     # likewise for each site
+```
+
+```powershell
+# Windows
 Expand-Archive engine/crawl-archives/cuet.zip -DestinationPath engine/corpus
 Expand-Archive engine/crawl-archives/bubt.zip -DestinationPath engine/data/sites   # likewise for each site
 ```
@@ -198,14 +233,18 @@ kept locally by the CUET scraper's owner and are gitignored.
 
 ### Rebuild the CUET corpus files
 
-`engine/corpus/cuet/documents.jsonl`, `pages.jsonl` and `manifest.json` are
-generated, not committed — they are rebuilt from the per-portion shards in
-`_shards/`, which are. After a pull:
+`pages.jsonl` and `manifest.json` in `engine/corpus/cuet/` are generated, not
+committed. They are rebuilt from the per-portion shards in `_shards/`, which are:
 
 ```bash
 cd engine
 uv run python -m engine.crawler.cuet --stage merge
 ```
+
+> [!WARNING]
+> This also overwrites `documents.jsonl`, which **is** committed and holds the text read
+> from CUET's PDFs and Word files. Put it back with `git restore corpus/cuet/documents.jsonl`
+> before `--stage combine` or `--stage graph`, and do not commit the overwritten one.
 
 No network, about a second. They are generated because four people each rewrite
 them in full, and a committed file that four people rewrite conflicts on every
@@ -232,9 +271,7 @@ uv run flake8 src scripts       # lint
 
 ### Adding a package
 
-**The scaffold ships with almost nothing** — PyYAML and numpy, because the
-given code uses them. Every other library is your choice. Decide what you need,
-then add it:
+Check that nothing already in `pyproject.toml` does the job, then:
 
 ```bash
 uv add <package>                # adds to pyproject.toml, resolves, updates uv.lock, installs
@@ -263,7 +300,7 @@ Your teammates then get it with one command:
 
 ```bash
 git pull
-uv sync            # makes your venv match the lock exactly
+uv sync --extra dev    # makes your venv match the lock exactly
 ```
 
 `uv sync` both installs what is missing **and removes what is no longer in the
@@ -274,7 +311,7 @@ Two failure modes worth recognising:
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Teammate gets `ModuleNotFoundError` for a package that works for you | you committed `pyproject.toml` but not `uv.lock` — or they have not run `uv sync` | commit both files; they run `uv sync` |
+| Teammate gets `ModuleNotFoundError` for a package that works for you | you committed `pyproject.toml` but not `uv.lock` — or they have not run `uv sync` | commit both files; they run `uv sync --extra dev` |
 | It works for you, fails on a clean clone | you `pip install`ed something instead of `uv add` | `uv add` it properly |
 
 **Merge conflicts in `uv.lock`**: never resolve them by hand — it is a generated
@@ -293,12 +330,18 @@ hand-written and the conflict is real — then run `uv lock`.
 ### Optional extras
 
 Extras group packages that only some people need, so a fresh clone stays small.
-The scaffold defines one (`dev`); add your own if a dependency is heavy or only
-relevant to one team:
+Add your own if a dependency is heavy or only relevant to one team:
+
+| Extra | For |
+|---|---|
+| `dev` | tests, formatting, linting |
+| `bge` | the BGE-M3 model behind CUET's search by meaning |
+| `browser` | the CUET scraper's page capture |
+| `ocr` | OCR helpers |
 
 ```bash
 uv add --optional pdf <package>      # creates a `pdf` extra
-uv sync --extra dev --extra pdf      # install it
+uv sync --extra dev --extra pdf      # install it; extras you leave out are removed
 uv sync --all-extras                 # everything
 ```
 
@@ -332,19 +375,19 @@ comment saying why, or the next person will "helpfully" bump it.
 ```bash
 uv lock --upgrade-package <package>    # bump ONE package, leave the rest alone
 uv lock --upgrade                      # bump everything — deliberately, not casually
-uv sync                                # apply the lock to your venv
+uv sync --extra dev                    # apply the lock to your venv
 ```
 
 Commit the new `uv.lock` and tell the team, because everyone will need
-`uv sync` after they pull it.
+`uv sync --extra dev` after they pull it.
 
 ### Reproducible installs
 
 ```bash
-uv sync --frozen --extra dev    # install exactly the lock; fail if it is stale
+uv sync --locked --extra dev    # install exactly the lock; fail if it is stale
 ```
 
-`--frozen` refuses to silently re-resolve. Use it on a shared machine or in CI so
+`--locked` refuses to silently re-resolve. Use it on a shared machine or in CI so
 "works on my machine" becomes an explicit failure instead of a mystery.
 
 ### Inspecting
@@ -380,9 +423,10 @@ Cortex/
     ├── CODEOWNERS            which team reviews which directory
     │
     ├── configs/              one YAML per pipeline stage per site (COMMITTED)
+    │   ├── sites.yaml        the sites `engine watch` keeps up to date, and how often
     │   └── README.md         how the four config types fit together + worked example
     │
-    ├── datasets/             Team C's golden Q&A sets (COMMITTED, reviewed in PRs)
+    ├── datasets/             golden Q&A sets for acme, bdren and cuet (COMMITTED)
     │   └── acme/             worked example + documents.sample.jsonl to author against
     │
     ├── fixtures/site/        a 5-page fake site + 2 real PDFs. Serve it locally to
@@ -392,7 +436,7 @@ Cortex/
     │   └── cuet/             this is a finished capture other teams build on.
     │       ├── _shards/          one JSON per portion. The source of truth.
     │       ├── <section dirs>    the .html/.md/.json triple per document
-    │       ├── documents.jsonl   GENERATED by `--stage merge`, gitignored
+    │       ├── documents.jsonl   text of CUET's files. `--stage merge` overwrites it
     │       ├── pages.jsonl       GENERATED — the `extract --run` interface
     │       └── _files/           PDFs, zipped in crawl-archives/cuet.zip
     │
@@ -406,49 +450,57 @@ Cortex/
     │   │   ├── raw/              HTML exactly as fetched
     │   │   ├── docs/             PDFs and other linked files
     │   │   └── tables/           markdown copies (also inlined into the text)
-    │   ├── index/<site>/<id>/    vectors + index_meta.json
+    │   ├── index/<site>/live/    the index that answers people, kept by `engine watch`
+    │   ├── index/<site>/<id>/    one built by hand with `engine index`
+    │   ├── schedule/             jobs.db, and each site's latest job output
     │   └── runs/<run_id>/        report.json + report.md
     │
     ├── scripts/
     │   ├── progress.py           how much of the scaffold is filled in
-    │   └── browse_documents.py   Team C's dataset authoring tool
+    │   ├── browse_documents.py   Team C's dataset authoring tool
+    │   └── get_bge_m3.sh         downloads the BGE-M3 model (2.3 GB)
+    │
+    ├── tests/                pytest: crawler/, knowledge/ and test_scheduler.py
     │
     └── src/engine/
-        ├── contracts/        GIVEN. Shared schemas — the only cross-team surface.
-        │                     Frozen after day 3. Imports no team package.
+        ├── contracts/        Shared schemas — the only cross-team surface.
+        │                     Frozen. Imports no team package.
+        ├── scheduler.py      `watch`, `refresh` and `status`: what runs when
         ├── crawler/          TEAM A. fetcher, frontier, discover, pipeline
         │   └── cuet/         CUET scraper (API-first). Split into four portions,
         │       └── builders/ one module per person. See its README.
-        ├── knowledge/        TEAM B. extraction, parsers, pdf, documents, chunking,
-        │                             embedding, store, indexer, retriever, rag
+        ├── knowledge/        TEAM B. Reading files (extraction, parsers, pdf, docling),
+        │                             chunking, embedding, store, retriever, rag,
+        │                             updater (the live index), recent_first,
+        │                             graph* (the knowledge graph)
         ├── evaluation/       TEAM C. dataset, metrics/, runner, report
-        └── cli/              GIVEN. argparse wrappers. Calls your code, no logic.
+        └── cli/              argparse wrappers. Calls the code above, little logic.
 ```
 
 **The dependency arrow points one way.** Teams depend on `contracts/`, never on
 each other. `crawler/` does not import `knowledge/`; `knowledge/` does not import
 `evaluation/`. That is what lets three teams work at once without collisions.
+There are two exceptions: the live index (`knowledge/updater.py`) uses the crawler's
+versions, links and dates, and CUET's `combine` uses `knowledge/docling.py`.
 
 ---
 
 ## 4. The three teams
 
-Each package has its own README with the build order, library guidance, the
-traps, and a definition of done. **Read yours before writing anything.**
+Each package has its own README with how it works, the traps, and a definition
+of done. **Read yours before writing anything.**
 
 Who owns what, including the boundaries and the handoffs, is written up in
 **[RESPONSIBILITIES.md](RESPONSIBILITIES.md)**. Read that first if you are
 wondering whether something is your job.
 
-| Team | Owns | Brief | Functions |
-|---|---|---|---|
-| **A — Crawler** | fetch a site, save the bytes | [crawler/README.md](engine/src/engine/crawler/README.md) | 16 |
-| **B — Knowledge** | clean → chunk → embed → answer | [knowledge/README.md](engine/src/engine/knowledge/README.md) | 24 |
-| **C — Evaluation** | golden dataset + scorecard | [evaluation/README.md](engine/src/engine/evaluation/README.md) | 14 |
+| Team | Owns | Brief |
+|---|---|---|
+| **A — Crawler** | fetch a site, save the bytes, on schedule | [crawler/README.md](engine/src/engine/crawler/README.md) |
+| **B — Knowledge** | clean → chunk → index → answer | [knowledge/README.md](engine/src/engine/knowledge/README.md) |
+| **C — Evaluation** | golden dataset + scorecard | [evaluation/README.md](engine/src/engine/evaluation/README.md) |
 
-Those counts are the stubs the scaffold defines. They will grow — the scaffold
-fixes the interfaces, and the classes behind them are yours to write.
-
+CUET's own scraper and knowledge graph: [crawler/cuet/README.md](engine/src/engine/crawler/cuet/README.md).
 Config reference: [engine/configs/README.md](engine/configs/README.md).
 
 ### How they stay in sync
@@ -463,71 +515,83 @@ Team A ──▶ data/sites/<site>/<run>/  ──▶ Team B ──▶ a Retrieve
 
 **Citations are the one requirement that spans all three.** Team A captures the
 provenance, Team B carries it into the vector store and out into the answer,
-Team C finds out whether it worked. Agree in week one what a citation has to
-show a reader and work backwards from there — discovering it in week three
-means a re-crawl.
-
-Two things make the rest work:
-
-1. **Nobody is ever blocked.** Team C builds against the `Retriever` protocol
-   with a ten-line fake and a sample corpus that ships with the repo. Team B
-   works from `fixtures/site/` without waiting for a real crawl.
-2. **Every stub says what it must do.** Signature, behaviour, the decisions that
-   matter, the traps, and which libraries to look at.
+Team C finds out whether it worked. Something missed at capture means a
+re-crawl.
 
 ---
 
 ## 5. The one rule
 
-**`engine/src/engine/contracts/` is frozen after day 3.**
+**`engine/src/engine/contracts/` is frozen.**
 
 `CrawledPage`, `CleanDocument`, `Chunk`, `Retriever`, `Answer`, `EvalCase` are
 how the three teams integrate without reading each other's code. Changing a
-field after the freeze costs everyone a re-run.
-
-Get all three teams in a room on day 2, agree the schemas, then treat that
-directory as requiring all-team sign-off. `CODEOWNERS` already enforces it.
+field costs everyone a re-run, so a change there needs all three teams to agree.
+`engine/CODEOWNERS` lists who reviews what.
 
 ---
 
-## 6. Tracking progress
+## 6. Tests
 
 ```bash
-uv run python scripts/progress.py
+uv run pytest -q                     # everything
+uv run pytest tests/knowledge -q     # one package
 ```
 
-```
-  Team A  crawler — capture a site             ███████·················   5/16   31%
-  Team B  knowledge — clean, embed, answer     ██······················   4/31   13%
-  Team C  evaluation — dataset and scoring     ████████████············   7/14   50%
+The tests need no keys and no outside network. Run them before every pull
+request: nothing runs them on GitHub.
 
-  TOTAL   functions implemented                ████····················  16/61   26%
-```
-
-The denominator grows as you add your own classes — the scaffold fixes the
-interfaces, not the implementations.
-
-`--detail` breaks it down file by file.
-
-**It does not check that the code is correct.** Correctness is judged by
-running the pipeline and reading the output, which is what the
-definition-of-done checklist in each team's README is for.
+They do not show whether answers are good. For that, run `engine eval` on a
+golden dataset, and read some answers yourself.
 
 ---
 
 ## 7. Commands
 
-Each becomes usable as the team that owns it finishes their part.
+Run them from `engine/`, as `uv run engine ...`. `--help` after any of them lists its options.
 
-| Command | Does | Team |
-|---|---|---|
-| `engine crawl --config configs/crawl.<site>.yaml` | Capture a site → `pages.jsonl` + bytes | A |
-| `engine extract --run data/sites/<site>/<run>` | Bytes → `documents.jsonl` | B |
-| `engine index --documents <path> --site <site>` | Chunk, embed, store | B |
-| `engine ask "<question>" --index <dir>` | Answer with citations. `--graph <graph.sqlite>` answers people and department questions from the graph first; it also works without `--index` | B |
-| `engine eval --dataset <path> --index <dir>` | Scorecard | C |
+**Keep sites up to date**
 
-The whole chain against the bundled fixture site, which needs no network:
+| Command | Does |
+|---|---|
+| `engine watch` | Crawl and index every enabled site on its schedule, until stopped |
+| `engine refresh <site>` | Update one listed site now, even one that is off, so check first that it agreed. `--kind quick`, `full` or `index` does only that part |
+| `engine status` | What ran, what is next, what is failing |
+| `engine history <url>` | Every captured version of one page or file |
+
+**Ask and score**
+
+| Command | Does |
+|---|---|
+| `engine ask "<question>" --index <dir>` | Answer with citations. `--config configs/eval.<site>.yaml` has a model write it. `--graph <graph.sqlite>` answers people and department questions from the graph first; it also works without `--index` |
+| `engine eval --dataset <path> --index <dir>` | Scorecard |
+
+**One step at a time**
+
+| Command | Does |
+|---|---|
+| `engine crawl --url <address>` | Capture any site with the default settings → `pages.jsonl` + bytes |
+| `engine crawl --config configs/crawl.<site>.yaml` | The same, with that site's settings |
+| `engine extract --run data/sites/<site>/<run>` | Bytes → `documents.jsonl` |
+| `engine index --documents <path> --config configs/index.<site>.yaml` | Chunk, embed, store |
+
+**To build CUET's knowledge graph**, from the committed files and with no network:
+
+```bash
+uv run python -m engine.crawler.cuet --stage combine
+uv run python -m engine.crawler.cuet --stage graph     # writes corpus/cuet/graph.sqlite
+```
+
+**To add a university:**
+
+1. Try `engine crawl --url <address> --max-pages 50`. It names the site's folder under `data/sites/`.
+2. Copy `configs/index.rmstu.yaml`, which needs no keys, to `configs/index.<site>.yaml`, and set
+   `site:` to that folder's name. Remove `include_private: true` unless everything the university
+   publishes may be searchable, passport clearance letters with ID numbers included.
+3. Add the site to `configs/sites.yaml` with that index config, and with `enabled: false` until the
+   university agrees. Entries are on by default.
+
+The whole chain against the bundled fixture site, which needs no network and no keys:
 
 ```bash
 cd engine
@@ -535,7 +599,7 @@ python3 -m http.server 8765 --directory fixtures/site &
 
 uv run engine crawl   --config configs/crawl.acme.yaml
 uv run engine extract --run data/sites/acme/<run> --min-text-chars 50
-uv run engine index   --documents data/sites/acme/<run>/documents.jsonl --site acme
+uv run engine index   --documents data/sites/acme/<run>/documents.jsonl --config configs/index.rmstu.yaml --site acme
 uv run engine ask     "how long does a refund take" --index data/index/acme/<id>
 ```
 
@@ -550,17 +614,16 @@ version with every knob explained.
 cd engine && cp .env.example .env      # then fill in
 ```
 
-The project fixes two things and leaves the rest open:
+What each site needs is in the table under [Run it on a server](#run-it-on-a-server).
+The choices behind it:
 
-- **Embeddings come from a hosted API.** Nothing runs a model locally — the
-  machines are 8 GB with no GPU. Which provider and which model are open. The one
-  exception is BGE-M3 on our own server (`configs/index.cuet.hybrid.yaml`).
-- **Qdrant Cloud is the vector store target.** How you get there, and whether
-  you build something simpler to develop against first, is open.
-
-`.env.example` lists the variables those imply. Add your own as you choose
-providers. `configs/` is committed; `.env` is not — **keys never go in a config
-file.**
+| Part | Used now |
+|---|---|
+| Search by word | our own code, no service or key. CUET, BRUR, CMU, RMSTU |
+| Search by meaning | Cohere for BdREN. BGE-M3 on our own server for CUET, optional: about 3.5 GB of memory, no GPU |
+| Where indexes are kept | files in `data/index/`. BdREN's vectors are in Qdrant Cloud |
+| Writing answers | a server that speaks the OpenAI API (`LLM_URL`), or Gemini for BdREN |
+| Reading files | built in, with Tesseract for scans and LibreOffice for `.doc`. Docling and an OCR service are optional |
 
 `engine ask` defaults to the `extractive` provider, which needs no key and just
 returns the best matching passage. That is enough to confirm retrieval works
@@ -570,47 +633,26 @@ before spending anything on generation.
 
 ---
 
-## 9. Suggested 15 days
-
-| Days | Team A | Team B | Team C |
-|---|---|---|---|
-| 1–3 | agree contracts; `fetcher`, `frontier` | agree contracts; `extraction`, `pdf` | agree contracts; metrics; **map the two sites with A and B** |
-| 4–8 | `discover`, `pipeline`; first real site | `parsers`, `documents`, `chunking` | `dataset`, `runner`; ~60 cases; **review A and B's output** |
-| 9–12 | 2–4 sites captured and tuned | `embedding`, `store`, `indexer`, `retriever`, `rag`; Qdrant Cloud | run eval against the real index; **feed failures back** |
-| 13–15 | freeze, handover notes | demo path end to end | final scorecard, written verdict |
-
-Two sequencing notes that matter more than they look:
-
-- **Team C does not wait for a pipeline.** For the first two weeks they work
-  alongside Teams A and B — reading captures and extracted text as *content*,
-  which is how the missing section or the mangled table gets found while it is
-  still a config change rather than a re-crawl. Their first real evaluation
-  runs on day 8, not day 14: a scorecard at the end is a post-mortem.
-- **Team B gets `extract` working before anything else.** It unblocks their own
-  iteration loop and gives Team A a way to check their captures.
-
----
-
-## 10. Roadmap
+## 9. Where it stands
 
 | | Status |
 |---|---|
-| Engine: crawl → extract → index → ask → eval | **In progress** — the 15-day build |
-| Qdrant Cloud as the vector store | Designed in; Team B implements |
-| `engine serve` — a minimal HTTP API + single-page UI | Planned, deferred until the engine works |
-| Django + Next.js frontend (auth, billing, multi-user) | Deferred. A SaaS boilerplate exists and can be brought in later; the `Answer` contract is already the API shape it would consume |
-
-The UI is deliberately last. Wiring an interface onto a pipeline that does not
-exist yet means building against imagined behaviour, and the first thing that
-changes when the crawler hits a real site is the shape of the data.
+| Crawl, extract, index, ask, eval | Working |
+| Scheduled crawls, page versions and live indexes | Working; not yet running permanently on a server |
+| BRUR, CMU and RMSTU | Set up and tried; waiting for each university's agreement |
+| CUET search by word and meaning | Working, opt-in |
+| Knowledge graph | CUET only |
+| A web page or API to ask questions through | Not built. Today it is the command line |
+| Sign-in, several users, billing | Later. The `Answer` contract is the shape an API would return |
 
 ---
 
-## 11. Crawling responsibly
+## 10. Crawling responsibly
 
 `obey_robots: true` and `delay_seconds >= 1.0` on every site you do not own. An
-impolite crawler gets the whole team's IP blocked on the first serious run, and
-that is not recoverable inside fifteen days.
+impolite crawler gets the whole team's IP blocked, and that is hard to undo.
+Switch a university on in `configs/sites.yaml` only once it has agreed to regular
+crawls. Never crawl anything behind a login.
 
 ## License
 
