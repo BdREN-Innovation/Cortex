@@ -1,0 +1,24 @@
+# Rangamati Science and Technology University: web pages and files, searched by word and by
+# meaning together. The meaning comes from Cohere, so the text of every passage and every
+# question is sent there. Needs COHERE_API_KEY. index.rmstu.yaml is by word only, with no key.
+#
+# `engine watch` uses it for data/index/rmstu/live when the site list is sites.api.yaml.
+
+site: rmstu
+
+# Everything the site publishes may be found, NOC letters and office orders too.
+# Without this line such files are withheld (src/engine/knowledge/private.py).
+include_private: true
+
+retrieval_mode: "hybrid"
+english_search: true
+embed_titles: true
+hybrid_candidate_k: 50              # results of each kind that are fused
+
+backend: "numpy"                    # in the index directory; plenty for one university
+embedding_provider: "cohere"        # or voyage, gemini: change the model with it
+embedding_model: "embed-multilingual-v3.0"
+
+chunk:
+  target_tokens: 350
+  min_tokens: 40

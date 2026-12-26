@@ -180,7 +180,8 @@ uv run engine ask "..." --index data/index/cuet/live --config configs/eval.cuet.
 ```
 
 * `engine watch` updates it after each crawl, for sites with `index:` in
-  `configs/sites.yaml`. It uses that `index.<site>.yaml` and needs the same keys.
+  `configs/sites.yaml` (in Docker `configs/sites.api.yaml`). It uses that index config and
+  needs the same keys.
 * Only pages whose content changed are read again, and only passages with new text
   are embedded. Settings changes apply on the next update by themselves; after
   changing the *extraction code*, run `refresh <site> --rebuild`.
@@ -216,7 +217,7 @@ A question that names an earlier year searches 1 and 2 together. `Answer.from_pa
 and `Citation.published` say when an answer is an old one, and a refusal names
 matching older items in `Answer.related`.
 
-Step 3 needs the live index of a site that is switched on in `configs/sites.yaml`
+Step 3 needs the live index of a site that is switched on in that same list,
 with an `index:`. `engine ask --no-fetch` leaves it out. While a crawl or index
 update of the site is running, nothing is fetched. An item that fails is asked for again
 after a day at the earliest. Notices about passport NOCs are

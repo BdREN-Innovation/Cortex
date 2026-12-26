@@ -9,12 +9,13 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from engine import scheduler
-from engine.cli.main import main
+from engine.cli.main import build_parser, main
 from engine.scheduler import Busy, Job, Store, due_at, load_sites, next_kind, run, watch
 
 HOUR = 3600
@@ -288,6 +289,27 @@ def test_stopping_the_worker_stops_its_crawl_and_a_restart_resumes(sites_file, u
 def test_the_shipped_site_list_is_valid():
     sites = load_sites("configs/sites.yaml")
     assert {"bdren", "cuet"} <= {name for name, site in sites.items() if site.enabled}
+
+
+def test_the_list_for_docker_differs_only_in_its_indexes():
+    usual, api = load_sites("configs/sites.yaml"), load_sites("configs/sites.api.yaml")
+    assert {name for name, site in usual.items() if site.index} == set(api)
+    for name, site in api.items():
+        # Which are on is each server's choice.
+        assert replace(site, index={}, enabled=True) == replace(
+            usual[name], index={}, enabled=True
+        )
+        assert site.index["embedding_provider"] == "cohere"
+        for key in ("include_private", "chunk"):
+            assert site.index.get(key) == usual[name].index.get(key)
+
+
+def test_the_environment_names_the_site_list(monkeypatch):
+    monkeypatch.setenv("CORTEX_SITES", "configs/sites.api.yaml")
+    for command in (["watch"], ["status"], ["refresh", "cuet"], ["ask", "who?"]):
+        assert build_parser().parse_args(command).sites == "configs/sites.api.yaml"
+    monkeypatch.setenv("CORTEX_SITES", "")
+    assert build_parser().parse_args(["watch"]).sites == "configs/sites.yaml"
 
 
 @pytest.mark.parametrize(

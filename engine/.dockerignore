@@ -1,0 +1,16 @@
+# Only what the Dockerfile copies.
+*
+!pyproject.toml
+!uv.lock
+!.python-version
+!src
+!configs
+!datasets
+!corpus
+**/__pycache__
+**/.DS_Store
+**/.env*
+corpus/*/_files/files
+corpus/*/graph.sqlite
+corpus/*/pages.jsonl
+corpus/*/documents.combined.jsonl

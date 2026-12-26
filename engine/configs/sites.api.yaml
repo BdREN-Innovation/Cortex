@@ -1,0 +1,64 @@
+# The sites `engine watch` keeps up to date in Docker, where embeddings come from an API.
+# The same sites and times as sites.yaml, which explains every setting; only the index
+# configs differ. CORTEX_SITES names this file, so no command needs --sites.
+#
+# Edits take effect without a restart; a changed `index:` after the next crawl, or at once with
+# `engine refresh <site> --kind index`. Set `enabled: false` for a site you do not want.
+
+sites:
+  - config: crawl.bdren.yaml
+    max_pages: 600                  # about 380 pages in December 2026
+    quick_pages:
+      - https://www.bdren.net.bd/notices
+      - https://www.bdren.net.bd/news
+      - https://www.bdren.net.bd/events
+    quick_every: 2h
+    full_every: 7d
+    index: index.bdren.yaml
+
+  - url: https://cuet.ac.bd/
+    max_pages: 2000                 # about 1500 pages in December 2026
+    quick_pages:
+      - https://cuet.ac.bd/
+      - https://cuet.ac.bd/notices/all-notice
+      - https://cuet.ac.bd/news
+      - https://cuet.ac.bd/events
+    quick_every: 6h
+    full_every: 7d
+    index: index.cuet.api.yaml
+
+  # Built by BdREN. Switch each on once that university has agreed to it.
+  - config: crawl.brur.yaml
+    enabled: false
+    quick_pages:
+      - https://brur.ac.bd/
+      - https://brur.ac.bd/noc-and-office-order
+      - https://brur.ac.bd/tender
+      - https://brur.ac.bd/career
+    quick_every: 6h
+    full_every: 7d
+    index: index.brur.api.yaml
+    extract: extract.brur.yaml
+
+  - config: crawl.cmu.yaml
+    enabled: false
+    quick_pages:
+      - https://cmu.edu.bd/
+      - https://cmu.edu.bd/notices
+      - https://cmu.edu.bd/news-events/1
+      - https://cmu.edu.bd/news-events/2
+    quick_every: 6h
+    full_every: 7d
+    index: index.cmu.api.yaml
+    extract: extract.cmu.yaml
+
+  - config: crawl.rmstu.yaml
+    enabled: false
+    quick_pages:
+      - https://rmstu.ac.bd/
+      - https://rmstu.ac.bd/notice-all
+      - https://rmstu.ac.bd/all-news
+      - https://rmstu.ac.bd/tender
+    quick_every: 6h
+    full_every: 7d
+    index: index.rmstu.api.yaml

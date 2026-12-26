@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -346,6 +347,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # One list for every command: `ask` and `refresh` with another list than the
+    # worker's would build its index again with other settings.
+    default_sites = os.environ.get("CORTEX_SITES") or "configs/sites.yaml"
     parser = argparse.ArgumentParser(prog="engine", description=__doc__.splitlines()[0])
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument(
@@ -387,7 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     status.set_defaults(func=cmd_status)
 
     for command in (watch, refresh, status):
-        command.add_argument("--sites", default="configs/sites.yaml", help="the site list")
+        command.add_argument("--sites", default=default_sites, help="the site list")
 
     history = sub.add_parser("history", help="every captured version of one page or file")
     history.add_argument("url")
@@ -414,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question")
     ask.add_argument("--index", help="path to an index directory")
     ask.add_argument("--graph", help="a graph.sqlite, for people, departments and file labels")
-    ask.add_argument("--sites", default="configs/sites.yaml", help="the site list")
+    ask.add_argument("--sites", default=default_sites, help="the site list")
     ask.add_argument(
         "--no-fetch", action="store_true", help="do not download older items a question needs"
     )
