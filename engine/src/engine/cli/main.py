@@ -429,14 +429,14 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question")
     ask.add_argument("--index", help="path to an index directory")
     ask.add_argument("--graph", help="a graph.sqlite, for people, departments and file labels")
+    ask.add_argument("--sites", default="configs/sites.yaml", help="the site list")
+    ask.add_argument(
+        "--no-fetch", action="store_true", help="do not download older items a question needs"
+    )
     ask.add_argument(
         "--pictures",
         action="store_true",
         help="save a picture of each PDF page the answer comes from, in <data root>/pictures",
-    )
-    ask.add_argument("--sites", default="configs/sites.yaml", help="the site list")
-    ask.add_argument(
-        "--no-fetch", action="store_true", help="do not download older items a question needs"
     )
     ask.add_argument("--config", help="configs/eval.<site>.yaml, for the rag settings")
     ask.add_argument("--provider", help="generation provider, overrides the config")
