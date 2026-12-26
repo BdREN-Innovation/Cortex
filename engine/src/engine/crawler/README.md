@@ -52,7 +52,9 @@ own unfinished work.
 | 3 | `discover.py` | Find links and linked files in HTML | through `test_pipeline_documents.py` |
 | | `page_checks.py` | Does a page need a browser? Did the capture work? | `test_page_checks.py` |
 | | `render.py` | Wait, scroll, press "load more", read tabs | `test_dynamic_site.py` |
+| | `recency.py` | How old a notice, news item or event is, and which are too old to take | `test_recency.py` |
 | | `sitemap.py` | Pages the site lists but may not link | `test_page_checks.py`, `test_dynamic_site.py` |
+| | `versions.py` | Number each version of a page or file, find old ones | `test_versions.py` |
 | 4 | `pipeline.py` | Chain them together, write the artifacts | `test_pipeline_documents.py` |
 
 `skips.py` holds the reasons a URL can be left out; both `fetcher.py` and
@@ -97,6 +99,66 @@ ours, not the site's.
 **Not handled:** links that exist only as a click handler inside a framework
 (a sitemap usually covers those), content inside iframes, and pages behind a
 login.
+
+### Versions and dates
+
+Each crawl is a separate dated folder, `data/sites/<site>/<site>-<UTC time>/`, and
+is never overwritten. Every page and file in `pages.jsonl` says in `meta` which
+version it is:
+
+| Field | Meaning |
+|---|---|
+| `run_id` | the crawl that captured this copy |
+| `version` | 1, 2, 3... goes up only when the content changes |
+| `version_date`, `version_run_id` | when, and in which crawl, this version first appeared |
+| `previous_run_id` | the last crawl holding the version before it, if it just changed |
+| `change_status` | `new`, `changed` or `unchanged` |
+
+`fetched_at` on the record is when the content was last confirmed. A page counts
+as changed when its text, links or pictures change, not its markup. Clocks and
+countdowns are ignored; a visitor counter or "3 hours ago" still counts.
+`manifest.json` has the totals under `changes`.
+
+To see where something came from, or what a page said before:
+
+```bash
+uv run engine history https://cuet.ac.bd/notices/noc
+```
+
+Do not delete a run to save space without checking that nothing cites it: it may
+hold the only copy of an old version.
+
+### Keeping sites up to date
+
+`configs/sites.yaml` lists the sites, the pages on each that change often, and how
+often to check. A **quick** crawl visits only those pages and any link on them that
+no earlier crawl has seen; a **full** crawl visits everything.
+
+```bash
+uv run engine watch              # the worker: runs what is due, until stopped
+uv run engine status             # last success, next run, failures (exit code 1)
+uv run engine refresh cuet       # update one site now
+```
+
+* The worker must stay running, on a machine that stays on: see "Run it on a
+  server" in the main README. After a restart it carries on from `data/schedule/jobs.db`. The first full crawl of a
+  site has to finish before its quick checks start.
+* A failed crawl is tried again after 15 minutes, then 30, 60 and so on. Nothing
+  already saved is touched. Each crawl's output is in `data/schedule/<site>-<kind>.log`.
+* For alerts, run `engine status` from whatever monitors the server. It exits with 1
+  when a job failed, is late (also because the worker is gone) or needs a person.
+* A run without a `manifest.json` was cut off, and is ignored.
+* A quick run's folder holds only what it visited, **not the whole site**. Do not
+  give it to `engine index`; the live index below reads all runs together.
+* With an `index:` config in the list, the search index is brought in line after
+  every crawl that worked. See "The live index" in `knowledge/README.md`.
+* A page counts as removed once the site has said "not found" (or sent visitors
+  elsewhere) in two runs at least an hour apart. A timeout, a server error or a
+  crawl that captured nothing never removes one. A fifth of a full crawl's budget
+  goes to earlier pages that no link led to, in turns, so on a site much bigger than
+  `max_pages` a removal can take several weeks to show. Raise `max_pages` there.
+* Unchanged pages and files are hard links to the earlier copy, so they take no
+  extra space. Copying `data/` elsewhere needs `rsync -H` to keep it that way.
 
 ### The decisions are yours
 
@@ -198,6 +260,7 @@ can quietly undo.
 | Missing pages that exist | raise `max_depth`, add seeds, loosen `include_patterns` |
 | Getting rate-limited or blocked | raise `fetch.delay_seconds` |
 | A huge PDF library swamping the run | `assets.max_documents` |
+| Old notices wanted too, or a shorter window | `recent.days` (31; 0 for no limit). What it left out is `too_old` in `skipped_pages.jsonl` and `failed_documents.jsonl`, with its title and date, so that a question can still find it (knowledge README, "Recent first, then past") |
 | Missing a whole section | add it to `seeds` — sitemap URLs make good seeds |
 
 **Content problems are not yours.** Cookie banners and nav menus in the

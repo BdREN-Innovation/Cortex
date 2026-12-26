@@ -12,10 +12,12 @@ that's all resolved here.
 """
 
 import zipfile
-import subprocess
-import tempfile
-from pathlib import Path
+from collections.abc import Callable
 
+from engine.knowledge.extraction import rows_to_markdown
+from engine.knowledge.tables import docx_grid, flatten
+
+from .office import converted
 from .pdf import (
     extract_pymupdf,
     extract_pdfplumber,
@@ -43,25 +45,7 @@ PDF_ENGINES = {
 MIN_TRUSTED_CHARS = 30  # comfortably below the shortest real doc in the CUET corpus (334 chars)
 
 def parse_doc(path: str) -> dict:
-    with tempfile.TemporaryDirectory() as tmp:
-
-        subprocess.run(
-            [
-                r"C:\Program Files\LibreOffice\program\soffice.exe",
-                "--headless",
-                "--convert-to",
-                "docx",
-                "--outdir",
-                tmp,
-                path,
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        docx_path = Path(tmp) / (Path(path).stem + ".docx")
-
+    with converted(path) as docx_path:
         return parse_docx(str(docx_path))
 
 def parse_pdf(path: str, engine: str = "auto") -> dict:
@@ -109,8 +93,16 @@ def extract_docx(path: str) -> tuple[str, list]:
     # hard-fail for anyone without python-docx installed — same convention
     # as fitz/pdfplumber inside the PDF engine functions.
     from docx import Document
+    from docx.oxml.ns import qn
 
     doc = Document(path)
+    # python-docx does not see what is inside a content control (a date picker, a
+    # drop-down, a repeating row), and the cells after it would move over.
+    for control in reversed(doc.element.body.xpath(".//w:sdt")):
+        for content in control.findall(qn("w:sdtContent")):
+            for child in list(content):
+                control.addprevious(child)
+        control.getparent().remove(control)
     text_parts, tables = [], []
 
     # doc.paragraphs and doc.tables lose interleaving order on their own
@@ -123,7 +115,13 @@ def extract_docx(path: str) -> tuple[str, list]:
                 text_parts.append(para.text)
         elif element.tag.endswith('}tbl'):
             table = next(t for t in doc.tables if t._tbl == element)
-            tables.append([[cell.text.strip() for cell in row.cells] for row in table.rows])
+            titles, rows = flatten(grid := docx_grid(table))
+            if len(rows) < 2 or len(rows[0]) < 2:  # a letterhead or signature block
+                cells = {id(cell): cell.text for row in grid for cell in row if cell.text}
+                text_parts.extend(cells.values())
+                continue
+            tables.append(rows)
+            text_parts.extend([*titles, rows_to_markdown(rows)])
 
     return "\n".join(text_parts), tables
 
@@ -166,6 +164,20 @@ def parse_document(path: str) -> dict:
     if file_type == "doc":
         return parse_doc(path)
     raise ValueError(f"Unsupported or unrecognized file type: {path}")
+
+
+def build_parser(name: str) -> Callable[[str], dict]:
+    """Map `parser:` in an extract config to a parser. Settings are checked
+    here, so a missing key stops the run instead of failing every file."""
+    if not name:
+        return parse_document
+    if name in ("docling", "docling-rapidocr"):
+        from .docling import DoclingParser
+
+        return DoclingParser.from_env(rapidocr=name == "docling-rapidocr")
+    raise ValueError(
+        f"Unknown parser: {name!r}. Supported: '' (built in), 'docling', 'docling-rapidocr'."
+    )
 
 
 def ingest_batch(paths: list[str]) -> tuple[list[dict], list[dict]]:

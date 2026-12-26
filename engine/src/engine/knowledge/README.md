@@ -167,6 +167,60 @@ entirely your call.
 
 ---
 
+### The live index
+
+`engine index` builds an index from one documents.jsonl, for experiments. The index
+that answers people is `data/index/<site>/live`, kept by `updater.py`:
+
+```bash
+uv run engine refresh cuet                 # crawl what changes often, then index
+uv run engine refresh cuet --kind index    # index only
+uv run engine ask "..." --index data/index/cuet/live --config configs/eval.cuet.yaml
+```
+
+* `engine watch` updates it after each crawl, for sites with `index:` in
+  `configs/sites.yaml`. It uses that `index.<site>.yaml` and needs the same keys.
+* Only pages whose content changed are read again, and only passages with new text
+  are embedded. Settings changes apply on the next update by themselves; after
+  changing the *extraction code*, run `refresh <site> --rebuild`.
+* A new version is written beside the old one and switched to at the end, so a
+  failed update leaves the old answers in place. Reopen the index to see the new one.
+* With Qdrant it fills its own collection, `<collection>-live-<model>`, and can
+  refill it without embedding again. Only one machine may keep a site's index.
+* Without `--config` no model is used: `ask` shows the passage that matches best.
+* If more than a fifth of the documents vanish at once they are kept and `status`
+  fails, because that is usually a broken site. `--allow-removals` accepts it.
+* An index damaged by a power cut is built again from the captures by the next update.
+* Passport clearance notices (NOC), and unreadable files that may be one, are
+  withheld: see `private.py`. `live/report.json` lists them, with everything the
+  last update did. To release one withheld by mistake, move its line in
+  `live/withheld.json` from `withheld` to `released`. `include_private: true` in
+  the index config withholds nothing for that site.
+* A changed model or backend gets a new collection, and the old one is deleted.
+* Each passage's `meta` says which `version` of the page it is and since when.
+
+### Recent first, then past
+
+A notice, news item or event keeps the day it was posted (`published`) on every
+passage. Nothing is moved when it gets old: the line is drawn when a question is
+asked. `engine ask` and `engine eval` go on to the next step only when the one
+before gave no answer, whether or not the question mentions a date:
+
+1. pages without a date (fees, forms, departments) and items of the last `rag.recent_days`
+2. older items in the index
+3. older items the crawler never downloaded, by title, from `live/listed.jsonl`.
+   The best two are fetched, indexed and asked. After that they belong to step 2.
+
+A question that names an earlier year searches 1 and 2 together. `Answer.from_past`
+and `Citation.published` say when an answer is an old one, and a refusal names
+matching older items in `Answer.related`.
+
+Step 3 needs the live index of a site that is switched on in `configs/sites.yaml`
+with an `index:`. `engine ask --no-fetch` leaves it out. While a crawl or index
+update of the site is running, nothing is fetched. An item that fails is asked for again
+after a day at the earliest. Notices about passport NOCs are
+not listed.
+
 ## 5. Fixing a site the extractor gets wrong
 
 Config, not code — so nobody edits a shared module:

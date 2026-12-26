@@ -1,0 +1,10 @@
+# uv run python -m engine.crawler.cuet --stage file-list
+# uv run engine extract --run corpus/cuet/_files --config configs/extract.cuet.yaml \
+#   --out corpus/cuet/documents.files.jsonl
+#
+# `--stage combine` uses documents.files.jsonl when it is there.
+
+# Needs DOCLING_URL and DOCLING_API_KEY in engine/.env.
+parser: docling-rapidocr          # English scans too; Bangla ones go to <out>.unread.json
+min_text_chars: 200
+save_tables: true

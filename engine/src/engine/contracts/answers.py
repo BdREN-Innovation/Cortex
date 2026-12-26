@@ -14,6 +14,8 @@ class Citation:
     title: str = ""
     section_path: list[str] = field(default_factory=list)
     quote: str = ""
+    # When it was posted, as 2026-12-05. Empty for what has no date.
+    published: str = ""
 
 
 @dataclass
@@ -29,3 +31,7 @@ class Answer:
     provider: str = ""
     latency_ms: int = 0
     usage: dict = field(default_factory=dict)
+    # True when it rests on a notice, news item or event from before the recent ones.
+    from_past: bool = False
+    # For a refusal: older items that may hold the answer but were never read.
+    related: list[Citation] = field(default_factory=list)

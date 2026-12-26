@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, TypeVar
 
 T = TypeVar("T")
+
+
+def flush(path: str | Path) -> None:
+    """Have the disk really hold a file or folder, so that a power cut cannot empty it.
+
+    Do it to a new file before it is renamed into place, and to its folder after.
+    """
+    path = Path(path)
+    if path.is_dir() and os.name == "nt":
+        return  # Windows cannot do this for a folder
+    handle = os.open(path, os.O_RDONLY if path.is_dir() else os.O_RDWR)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
 
 
 def _default(value: Any) -> Any:

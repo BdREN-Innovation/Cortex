@@ -54,6 +54,7 @@ TEAM B OWNS THIS FILE.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Protocol
 
@@ -170,6 +171,9 @@ class OpenAIEmbedder:
         return [item.embedding for item in resp.data]
 
 
+COHERE_MODEL = "embed-multilingual-v3.0"
+
+
 class CohereEmbedder:
     """Cohere's embeddings endpoint.
 
@@ -185,7 +189,7 @@ class CohereEmbedder:
     about, it's an intentional part of how this specific model works.
     """
 
-    def __init__(self, model: str = "embed-multilingual-v3.0", batch_size: int = 96, max_retries: int = 5):
+    def __init__(self, model: str = COHERE_MODEL, batch_size: int = 96, max_retries: int = 5):
         try:
             import cohere
         except ImportError as e:
@@ -195,6 +199,11 @@ class CohereEmbedder:
         self.batch_size = batch_size
         self.max_retries = max_retries
         self.dimensions = 1024  # embed-multilingual-v3.0's fixed output size
+        if not (os.environ.get("COHERE_API_KEY") or os.environ.get("CO_API_KEY") or "").strip():
+            # Cohere itself would only say "unauthorized", after five tries.
+            raise ValueError(
+                "COHERE_API_KEY is not set. Copy engine/.env.example to engine/.env and fill it in."
+            )
         self._client = cohere.Client()  # reads COHERE_API_KEY from env
 
     def embed(self, texts: list[str]) -> np.ndarray:

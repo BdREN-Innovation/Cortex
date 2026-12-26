@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from engine.contracts import documents
 from engine.knowledge.extraction import extract, rows_to_markdown, SiteSelectors
-from engine.knowledge.parsers import parse_document
+from engine.knowledge.parsers import build_parser
 from engine.contracts.documents import (
     Asset,
     CleanDocument,
@@ -78,6 +80,18 @@ def _is_docx(page: CrawledPage) -> bool:
 def _is_doc(page: CrawledPage) -> bool:
     return str(page.content_path).lower().endswith(".doc")
 
+
+def _is_office(page: CrawledPage) -> bool:
+    """Spreadsheets and slides. Without this they were read as if they were HTML."""
+    return str(page.content_path).lower().endswith((".xlsx", ".xls", ".pptx", ".ppt"))
+
+
+def _reading_meta(parsed: dict) -> dict:
+    """What a citation or a reviewer needs to know about how a file was read."""
+    keys = ("page_offsets", "unread_pages", "unread_reason", "ocr_pages")
+    return {key: parsed[key] for key in keys if parsed.get(key)}
+
+
 def _tables_to_assets(
     run_dir: Path, page: CrawledPage, raw_tables: list, config: ExtractConfig
 ) -> list[dict]:
@@ -130,12 +144,17 @@ def _section_path_for(page: CrawledPage) -> list[str]:
     return []
 
 
+# An email address or a phone number. A page that has one is worth keeping however
+# short it is: many staff profiles are a name, a post and how to reach the person.
+CONTACT = re.compile(r"[\w.+-]+@[\w-]+\.\w|(?<![\w/-])\+?\d(?:[ ()-]{0,2}\d){8,13}(?![\w/-])")
+
+
 def _process_html(run_dir: Path, page: CrawledPage, config: ExtractConfig) -> CleanDocument | None:
     html_path = run_dir / page.content_path
     html = html_path.read_text(encoding="utf-8", errors="replace")
     result = extract(html, url=page.url, selectors=config.selectors)
 
-    if len(result.text.strip()) < config.min_text_chars:
+    if len(result.text.strip()) < config.min_text_chars and not CONTACT.search(result.text):
         log.info("drop thin page: %s (%d chars)", page.url, len(result.text.strip()))
         return None
 
@@ -156,9 +175,11 @@ def _process_html(run_dir: Path, page: CrawledPage, config: ExtractConfig) -> Cl
     )
 
 
-def _process_pdf(run_dir: Path, page: CrawledPage, config: ExtractConfig) -> CleanDocument | None:
+def _process_pdf(
+    run_dir: Path, page: CrawledPage, config: ExtractConfig, parse: Callable[[str], dict]
+) -> CleanDocument | None:
     pdf_path = run_dir / page.content_path
-    parsed = parse_document(str(pdf_path))
+    parsed = parse(str(pdf_path))
 
     if parsed["empty"] or len(parsed["text"].strip()) < config.min_text_chars:
         log.info("drop thin/empty pdf: %s", page.url)
@@ -181,13 +202,16 @@ def _process_pdf(run_dir: Path, page: CrawledPage, config: ExtractConfig) -> Cle
             "source_url": page.url,
             "content_type": page.content_type,
             "ocr_used": parsed.get("ocr_used", False),
+            **_reading_meta(parsed),
         },
     )
 
 
-def _process_doc(run_dir: Path, page: CrawledPage, config: ExtractConfig) -> CleanDocument | None:
+def _process_doc(
+    run_dir: Path, page: CrawledPage, config: ExtractConfig, parse: Callable[[str], dict]
+) -> CleanDocument | None:
     doc_path = run_dir / page.content_path
-    parsed = parse_document(str(doc_path))
+    parsed = parse(str(doc_path))
 
     if parsed["empty"] or len(parsed["text"].strip()) < config.min_text_chars:
         log.info("drop thin/empty doc: %s", page.url)
@@ -215,6 +239,7 @@ def _process_doc(run_dir: Path, page: CrawledPage, config: ExtractConfig) -> Cle
             **page.meta,
             "source_url": page.url,
             "content_type": page.content_type,
+            **_reading_meta(parsed),
         },
     )
 
@@ -223,10 +248,26 @@ def extract_documents(
     run_dir: str | Path,
     config: ExtractConfig | None = None,
     out_path: str | Path | None = None,
+    failures: list[str] | None = None,
 ) -> Path:
+    """Read every capture of a run. The URLs that could not be read are added to
+    `failures`; a page left out for having too little text is not one."""
     run_dir = Path(run_dir)
     config = config or ExtractConfig()
     out_path = Path(out_path) if out_path else run_dir / "documents.jsonl"
+
+    parser = build_parser(config.parser)
+    unread: list[dict] = []
+
+    def parse(path: str) -> dict:
+        """Read a file, noting what could not be read even if nothing could."""
+        parsed = parser(path)
+        reasons = parsed.get("unread_by_reason") or {}
+        if parsed.get("unread_reason"):
+            reasons = {parsed["unread_reason"]: []}
+        if reasons:
+            unread.append({"url": page.url, "path": page.content_path, "pages": reasons})
+        return parsed
 
     pages = _load_pages(run_dir)
 
@@ -243,14 +284,17 @@ def extract_documents(
 
         try:
             if _is_pdf(page):
-                doc = _process_pdf(run_dir, page, config)
-            elif _is_docx(page) or _is_doc(page):
-                doc = _process_doc(run_dir, page, config)
+                doc = _process_pdf(run_dir, page, config, parse)
+            elif _is_docx(page) or _is_doc(page) or _is_office(page):
+                doc = _process_doc(run_dir, page, config, parse)
             else:
                 doc = _process_html(run_dir, page, config)
         except Exception:
             log.exception("failed to extract %s", page.url)
+            unread.append({"url": page.url, "path": page.content_path, "pages": {"error": []}})
             n_errors += 1
+            if failures is not None:
+                failures.append(page.url)
             continue
 
         if doc is None:
@@ -261,6 +305,8 @@ def extract_documents(
         if problems:
             log.error("dropping invalid document %s: %s", page.url, "; ".join(problems))
             n_invalid += 1
+            if failures is not None:
+                failures.append(page.url)
             continue
 
         if _is_pdf(page):
@@ -280,6 +326,12 @@ def extract_documents(
     with out_path.open("w", encoding="utf-8") as f:
         for doc in documents:
             f.write(json.dumps(doc.__dict__, default=str, ensure_ascii=False) + "\n")
+
+    if config.parser:
+        # The work list for a later pass, such as an OCR model that reads Bangla.
+        out_path.with_suffix(".unread.json").write_text(
+            json.dumps(unread, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
 
     log.info(
         "extract_documents: %d docs (%d pdf, %d docx) | dropped: %d thin, %d dup, %d invalid | %d errors -> %s",

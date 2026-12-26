@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, NavigableString, Tag
+
+from engine.knowledge.tables import flatten, html_grid
 
 STRIP_TAGS = ["script", "style", "noscript", "template", "svg", "iframe", "form"]
 CHROME_TAGS = ["nav", "header", "footer", "aside"]
@@ -23,7 +26,13 @@ class Extracted:
     text: str
     section_path: list[str] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
-    tables: list[dict] = field(default_factory=list)
+    tables: list[list[list[str]]] = field(default_factory=list)  # rows of cells
+
+
+def _cell(value: object) -> str:
+    text = " ".join(str("" if value is None else value).replace("|", "\\|").split())
+    # Dashes alone would read as the line under the headings.
+    return "–" if re.fullmatch(r":?-{3,}:?", text) else text
 
 
 def rows_to_markdown(rows: list[list[str]]) -> str:
@@ -32,7 +41,7 @@ def rows_to_markdown(rows: list[list[str]]) -> str:
     width = max(len(r) for r in rows)
     norm = []
     for r in rows:
-        cells = ["" if c is None else str(c).replace("|", "\\|").replace("\n", " ").strip() for c in r]
+        cells = [_cell(c) for c in r]
         cells += [""] * (width - len(cells))
         norm.append(cells)
     header, *body = norm
@@ -42,17 +51,38 @@ def rows_to_markdown(rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
-def table_to_markdown(table: Tag) -> str:
-    rows: list[list[str]] = []
+def read_table(table: Tag) -> tuple[list[str], list[list[str]]]:
+    """(titles, rows) of an HTML table, or no rows if it only lays out the page."""
+    if table.find("table"):
+        return [], []
+    titles, rows = flatten(html_grid(table))
+    if len(rows) < 2 or len(rows[0]) < 2:
+        return [], []
+    caption = table.find("caption")
+    if caption is not None:
+        titles.insert(0, " ".join(caption.get_text(" ").split()))
+    return [title for title in titles if title], rows
+
+
+def read_facts(table: Tag) -> list[str]:
+    """`Phone: 123` for each row, if the rows are headings beside their values."""
+    if table.find("table"):
+        return []
+    caption = table.find("caption")
+    facts = [] if caption is None else [" ".join(caption.get_text(" ").split())]
+    pairs = 0
     for tr in table.find_all("tr"):
-        cells: list[str] = []
-        for cell in tr.find_all(["td", "th"]):
-            text = cell.get_text(" ", strip=True)
-            colspan = int(cell.get("colspan", 1) or 1)
-            cells.extend([text] * colspan)  # repeat merged cell across columns
-        if cells:
-            rows.append(cells)
-    return rows_to_markdown(rows)
+        cells = tr.find_all(["td", "th"], recursive=False)
+        texts = [" ".join(cell.get_text(" ").split()) for cell in cells]
+        if len(cells) == 1:  # a title, or the name of a section
+            facts.append(texts[0])
+        elif [cell.name for cell in cells] == ["th", "td"]:
+            pairs += 1
+            name, value = texts
+            facts.append(f"{name.rstrip(' :')}: {value}" if name else value)
+        elif cells:
+            return []
+    return [fact for fact in facts if fact.strip(" :")] if pairs else []
 
 
 def _extract_breadcrumb(soup: BeautifulSoup, override_selector: str) -> list[str]:
@@ -75,6 +105,20 @@ def _collapse_blank_lines(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _title(soup: BeautifulSoup) -> str:
+    """The page's title, with its main heading in front when the title lacks it.
+
+    Many sites give every page the same title, the university's name. The heading is
+    then the only place that says which department or person a page is about.
+    """
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    headings = (" ".join(h1.get_text(" ").split()) for h1 in soup.find_all("h1"))
+    heading = next(filter(None, headings), "")
+    if not heading or len(heading) > 150 or heading.casefold() in title.casefold():
+        return title
+    return f"{heading} | {title}" if title else heading
+
+
 def extract(html: str, url: str, selectors: SiteSelectors | None = None) -> Extracted:
     selectors = selectors or SiteSelectors()
     soup = BeautifulSoup(html, "html.parser")
@@ -84,7 +128,7 @@ def extract(html: str, url: str, selectors: SiteSelectors | None = None) -> Extr
         for el in soup.select(sel):
             el.decompose()
 
-    title = soup.title.get_text(strip=True) if soup.title else ""
+    title = _title(soup)
 
     meta = {}
     desc = soup.find("meta", attrs={"name": "description"})
@@ -114,12 +158,17 @@ def extract(html: str, url: str, selectors: SiteSelectors | None = None) -> Extr
         # could get blanked out entirely.
         root = soup.body or soup
 
-    tables: list[dict] = []
-    for i, table in enumerate(root.find_all("table")):
-        md = table_to_markdown(table)
-        if md:
-            tables.append({"index": i, "markdown": md})
-            table.replace_with(NavigableString("\n" + md + "\n"))
+    tables: list[list[list[str]]] = []
+    for table in root.find_all("table"):
+        facts = read_facts(table)
+        if facts:
+            table.replace_with(NavigableString("\n" + "\n".join(facts) + "\n"))
+            continue
+        titles, rows = read_table(table)
+        if rows:
+            tables.append(rows)
+            block = "\n".join([*titles, rows_to_markdown(rows)])
+            table.replace_with(NavigableString("\n" + block + "\n"))
 
     for img in root.find_all("img"):
         alt = (img.get("alt") or "").strip()

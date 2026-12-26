@@ -1,0 +1,103 @@
+# The sites `engine watch` keeps up to date. Edits take effect without a restart.
+#
+#   uv run engine watch              start the worker
+#   uv run engine status             what ran, what is next, what is failing
+#   uv run engine refresh cuet       update one site right now
+#
+# quick: visits only quick_pages and links on them not seen before.
+# full:  crawls the whole site.
+#
+# index: the search index is brought in line after every crawl that worked, using
+#        this index config. Leave it out to crawl only. Ask it with
+#        `engine ask "..." --index data/index/<site>/live --config configs/eval.<site>.yaml`.
+#        An `extract:` config can be named the same way.
+#
+# url uses the default crawl settings; config names a crawl.<site>.yaml instead.
+# max_pages: how many pages a full crawl may visit. `engine status` warns when the
+#        site has more.
+#
+# Only bdren.net.bd is our own network. Keep other sites at 6h or slower, and
+# switch one on only when it is agreed that we may crawl it regularly.
+
+sites:
+  - config: crawl.bdren.yaml
+    max_pages: 600                  # about 380 pages in December 2026
+    quick_pages:
+      - https://www.bdren.net.bd/notices
+      - https://www.bdren.net.bd/news
+      - https://www.bdren.net.bd/events
+    quick_every: 2h
+    full_every: 7d
+    index: index.bdren.yaml
+
+  - url: https://cuet.ac.bd/
+    max_pages: 2000                 # about 1500 pages in December 2026
+    quick_pages:
+      - https://cuet.ac.bd/
+      - https://cuet.ac.bd/notices/all-notice
+      - https://cuet.ac.bd/news
+      - https://cuet.ac.bd/events
+    quick_every: 6h
+    full_every: 7d
+    index: index.cuet.yaml
+
+  # Built by BdREN. Switch each on once that university has agreed to it.
+  - config: crawl.brur.yaml
+    enabled: false
+    quick_pages:
+      - https://brur.ac.bd/
+      - https://brur.ac.bd/noc-and-office-order
+      - https://brur.ac.bd/tender
+      - https://brur.ac.bd/career
+    quick_every: 6h
+    full_every: 7d
+    index: index.brur.yaml
+    extract: extract.brur.yaml
+
+  - config: crawl.cmu.yaml
+    enabled: false
+    quick_pages:
+      - https://cmu.edu.bd/
+      - https://cmu.edu.bd/notices
+      - https://cmu.edu.bd/news-events/1
+      - https://cmu.edu.bd/news-events/2
+    quick_every: 6h
+    full_every: 7d
+    index: index.cmu.yaml
+    extract: extract.cmu.yaml
+
+  - config: crawl.rmstu.yaml
+    enabled: false
+    quick_pages:
+      - https://rmstu.ac.bd/
+      - https://rmstu.ac.bd/notice-all
+      - https://rmstu.ac.bd/all-news
+      - https://rmstu.ac.bd/tender
+    quick_every: 6h
+    full_every: 7d
+    index: index.rmstu.yaml
+
+  - config: crawl.uiu.yaml
+    enabled: false
+    quick_pages:
+      - https://www.uiu.ac.bd/notice/
+      - https://www.uiu.ac.bd/news/
+      - https://www.uiu.ac.bd/event/
+
+  - config: crawl.bubt.yaml
+    enabled: false
+    quick_pages:
+      - https://www.bubt.edu.bd/notice
+      - https://www.bubt.edu.bd/events
+
+  - config: crawl.green.yaml
+    enabled: false
+    quick_pages:
+      - https://green.edu.bd/notice
+      - https://green.edu.bd/news
+
+  - config: crawl.daffodil.yaml
+    enabled: false
+    quick_pages:
+      - https://daffodilvarsity.edu.bd/
+      - https://daffodilvarsity.edu.bd/events

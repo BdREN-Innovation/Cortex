@@ -74,6 +74,86 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── scheduled crawls ───────────────────────────────────────────────────────
+def cmd_watch(args: argparse.Namespace) -> int:
+    from engine.scheduler import Busy, watch
+
+    if not args.verbose:
+        logging.getLogger("engine").setLevel(logging.INFO)
+    try:
+        watch(args.sites, args.data_root, parallel=args.parallel, once=args.once)
+    except Busy:
+        print("engine watch is already running for this data folder", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_refresh(args: argparse.Namespace) -> int:
+    from engine.scheduler import Busy, Store, load_sites, run
+
+    sites = load_sites(args.sites)
+    if args.site not in sites:
+        print(f"no site {args.site!r} in {args.sites}; it has {', '.join(sites)}", file=sys.stderr)
+        return 1
+
+    site = sites[args.site]
+    if args.kind:
+        kinds = [args.kind]
+    elif args.rebuild or args.allow_removals:
+        kinds = ["index"]
+    else:
+        crawled = Store(args.data_root).get(site.name, "full").succeeded
+        kinds = ["quick" if site.quick_pages and crawled else "full"]
+        kinds += ["index"] if site.index else []
+
+    for kind in kinds:
+        try:
+            job = run(site, kind, args.data_root, args.rebuild, args.allow_removals)
+        except Busy:
+            print(f"{site.name} has a job running right now", file=sys.stderr)
+            return 1
+
+        if job.error:
+            print(f"\n{site.name}: {kind} failed: {job.error}", file=sys.stderr)
+            return 1
+        print(f"\n{site.name}: {kind} done: {job.summary}")
+        if job.warning:
+            print(f"WARNING {job.warning}")
+        if kind == "index":
+            print(f"index -> {Path(args.data_root) / 'index' / site.name / 'live'}")
+        else:
+            print(f"run -> {Path(args.data_root) / 'sites' / site.name / job.run_id}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from engine.scheduler import load_sites, status
+
+    report, healthy = status(load_sites(args.sites), args.data_root)
+    print(report)
+    return 0 if healthy else 1
+
+
+# ── history ────────────────────────────────────────────────────────────────
+def cmd_history(args: argparse.Namespace) -> int:
+    from engine.crawler import versions
+    from engine.crawler.pipeline import site_name
+
+    site_dir = Path(args.data_root) / "sites" / (args.site or site_name(args.url))
+    found = versions.history(site_dir, args.url)
+
+    if not found:
+        print(f"no capture of {args.url} under {site_dir}")
+        return 1
+
+    for version in found:
+        print(f"version {version.number}")
+        print(f"  first captured  {version.first_seen}  in {version.first_run_id}")
+        print(f"  last confirmed  {version.last_seen}  in {version.last_run_id}")
+        print(f"  saved copy      {site_dir / version.last_run_id / version.content_path}")
+    return 0
+
+
 # ── extract ────────────────────────────────────────────────────────────────
 def cmd_extract(args: argparse.Namespace) -> int:
     from engine.knowledge.documents import ExtractConfig, extract_documents
@@ -104,16 +184,70 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def _past_fetcher(args: argparse.Namespace, name: str):
+    """How to fetch older items for a question, if this site may be crawled from here."""
+    from engine.knowledge.recent_first import Listed
+    from engine.knowledge.retriever import load_retriever
+    from engine.scheduler import fetch_past, load_sites
+
+    live = Path(args.data_root) / "index" / name / "live"
+    if args.no_fetch or not Path(args.sites).is_file():
+        return None
+    if Path(args.index).resolve() != live.resolve():
+        return None
+    try:
+        site = load_sites(args.sites).get(name)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, yaml.YAMLError) as exc:
+        print(f"older items cannot be fetched, {args.sites}: {exc}", file=sys.stderr)
+        return None
+    if not site or not site.enabled or not site.index:
+        return None
+
+    def fetch(items):
+        wanted = {item.meta["url"]: item.meta["parent_url"] for item in items}
+        print(f"Fetching {len(wanted)} older item(s) from the site...", file=sys.stderr)
+        came = fetch_past(site, wanted, args.data_root)
+        # The list anew either way: an item may have turned out to be private.
+        return load_retriever(args.index) if came else None, Listed.beside(args.index, name)
+
+    return fetch
+
+
 # ── ask ────────────────────────────────────────────────────────────────────
 def cmd_ask(args: argparse.Namespace) -> int:
-    from engine.knowledge.rag import RagConfig, answer
-    from engine.knowledge.retriever import load_retriever
+    from engine.knowledge.graph_answers import GraphAnswers
+    from engine.knowledge.rag import RagConfig
+    from engine.knowledge.recent_first import Listed, answer_recent_first
+    from engine.knowledge.retriever import SparseRetriever, load_retriever
+
+    if not args.index and not args.graph:
+        raise SystemExit("engine ask needs --index, --graph, or both")
 
     payload = _load_yaml(args.config) if args.config else {}
+    # An eval config keeps these under `rag:`; a bare rag config is fine too.
+    payload = dict(payload.get("rag") or payload)
     payload.update(_overrides(provider=args.provider, model=args.model, top_k=args.top_k))
 
-    retriever = load_retriever(args.index)
-    result = answer(args.question, retriever, RagConfig.from_dict(payload))
+    retriever = load_retriever(args.index) if args.index else None
+    graph = GraphAnswers.open(args.graph) if args.graph else None
+    if retriever and payload.get("provider", "") in ("", "extractive"):
+        print(
+            "No model is used: this is the passage that matches best, not a checked answer. "
+            "For answers pass --config configs/eval.<site>.yaml",
+            file=sys.stderr,
+        )
+        if isinstance(retriever, SparseRetriever):
+            # Otherwise any passage with one word of the question would count.
+            payload.setdefault("min_coverage", 0.5)
+    listed = Listed.beside(args.index, retriever.university_id) if retriever else None
+    result = answer_recent_first(
+        args.question,
+        retriever,
+        RagConfig.from_dict(payload),
+        graph=graph,
+        listed=listed,
+        fetch=_past_fetcher(args, retriever.university_id) if listed else None,
+    )
 
     print(f"\n{result.text}\n")
     if result.citations:
@@ -121,8 +255,17 @@ def cmd_ask(args: argparse.Namespace) -> int:
         for position, citation in enumerate(result.citations, start=1):
             where = " > ".join(citation.section_path) if citation.section_path else citation.title
             print(f"  [{position}] {where or citation.canonical_url}")
-            print(f"      {citation.canonical_url}")
-    print(f"\n({result.latency_ms} ms, {len(result.retrieved_chunk_ids)} chunks retrieved)")
+            posted = f"  (posted {citation.published})" if citation.published else ""
+            print(f"      {citation.canonical_url}{posted}")
+    if result.from_past:
+        print("\nThis comes from an older item, not from the latest ones.")
+    if result.related:
+        print("Older items that may help, not in the knowledge base:")
+        for item in result.related:
+            print(f"  {item.published or 'no date':<10}  {item.title}")
+            print(f"      {item.canonical_url}")
+    found = f"{len(result.retrieved_chunk_ids)} chunks retrieved"
+    print(f"\n({result.latency_ms} ms, {'from the graph' if result.provider == 'graph' else found})")
     return 0
 
 
@@ -162,6 +305,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(f"  {key:<28} {shown}")
     print(f"\nreport -> {out_dir}")
 
+    if errors := [result for result in report.results if not result.metrics]:
+        print(
+            f"\nerror: {len(errors)} of {len(report.results)} questions were not answered at all, "
+            f"so the numbers say little. The first: {errors[0].failure_reason}",
+            file=sys.stderr,
+        )
+        return 2
+
     # Non-zero exit lets CI gate on a regression. Which metric gates the build
     # is named on the command line, so it is not fixed here either.
     if args.gate_metric and args.gate_min is not None:
@@ -194,6 +345,39 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument("--max-pages", type=int, help="override the page budget")
     crawl.set_defaults(func=cmd_crawl)
 
+    watch = sub.add_parser("watch", help="keep every listed site up to date, until stopped")
+    watch.add_argument("--parallel", type=int, default=2, help="sites to crawl at once")
+    watch.add_argument("--once", action="store_true", help="run what is due now, then exit")
+    watch.set_defaults(func=cmd_watch)
+
+    refresh = sub.add_parser("refresh", help="update one listed site right now")
+    refresh.add_argument("site")
+    refresh.add_argument(
+        "--kind",
+        choices=["quick", "full", "index"],
+        help="do only this; default: a quick crawl if possible, then the index",
+    )
+    refresh.add_argument(
+        "--rebuild", action="store_true", help="index: read every saved page and file again"
+    )
+    refresh.add_argument(
+        "--allow-removals",
+        action="store_true",
+        help="index: accept that a large part of the site is gone",
+    )
+    refresh.set_defaults(func=cmd_refresh)
+
+    status = sub.add_parser("status", help="scheduled crawls: last, next and failing")
+    status.set_defaults(func=cmd_status)
+
+    for command in (watch, refresh, status):
+        command.add_argument("--sites", default="configs/sites.yaml", help="the site list")
+
+    history = sub.add_parser("history", help="every captured version of one page or file")
+    history.add_argument("url")
+    history.add_argument("--site", help="folder under data/sites, if not named after the domain")
+    history.set_defaults(func=cmd_history)
+
     extract = sub.add_parser(
         "extract", help="turn a crawl run's captured bytes into documents.jsonl"
     )
@@ -212,7 +396,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     ask = sub.add_parser("ask", help="ask the knowledge base a question")
     ask.add_argument("question")
-    ask.add_argument("--index", required=True, help="path to an index directory")
+    ask.add_argument("--index", help="path to an index directory")
+    ask.add_argument("--graph", help="a graph.sqlite, for people and department questions")
+    ask.add_argument("--sites", default="configs/sites.yaml", help="the site list")
+    ask.add_argument(
+        "--no-fetch", action="store_true", help="do not download older items a question needs"
+    )
     ask.add_argument("--config", help="configs/eval.<site>.yaml, for the rag settings")
     ask.add_argument("--provider", help="generation provider, overrides the config")
     ask.add_argument("--model", help="overrides the config")

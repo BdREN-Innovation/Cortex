@@ -55,6 +55,19 @@ RETRYABLE_STATUSES = {429, 502, 503, 504}
 # seconds; beyond it a crawl would never finish and needs a person to decide.
 MAX_CRAWL_DELAY = 30.0
 
+# The same for a server's Retry-After, which is often an hour. A crawl that slept
+# that long for each address would be stopped before it saved anything.
+MAX_RETRY_WAIT = 30.0
+
+# How Playwright says that the whole browser is gone, not just one page.
+_BROWSER_GONE = ("has been closed", "browser has disconnected", "Connection closed")
+
+INSTALL_BROWSER = "uv run playwright install --with-deps chromium"
+
+
+class BrowserUnavailable(RuntimeError):
+    """The browser does not start. No page after this one would load either."""
+
 
 @dataclass
 class _RenderCall:
@@ -63,6 +76,8 @@ class _RenderCall:
     patience: float = 1.0
     notes: list[str] = field(default_factory=list)
     requests: Requests = field(default_factory=Requests)
+    # The one that rendered it, which may have been replaced since.
+    browser: AsyncWebCrawler | None = None
 
 
 # Crawl4AI's hooks are shared by every render, so the hook finds its own call here.
@@ -181,6 +196,7 @@ class Fetcher:
 
         # Persistent Crawl4AI browser for the lifetime of this Fetcher.
         self._crawler: AsyncWebCrawler | None = None
+        self._restarting = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # politeness
@@ -302,7 +318,7 @@ class Fetcher:
         if retry_after:
             # Retry-After can be either seconds or an HTTP date.
             try:
-                return max(0.0, float(retry_after))
+                return min(MAX_RETRY_WAIT, max(0.0, float(retry_after)))
             except ValueError:
                 try:
                     retry_date = parsedate_to_datetime(retry_after)
@@ -312,7 +328,7 @@ class Fetcher:
 
                     now = datetime.now(timezone.utc)
 
-                    return max(0.0, (retry_date - now).total_seconds())
+                    return min(MAX_RETRY_WAIT, max(0.0, (retry_date - now).total_seconds()))
 
                 except (TypeError, ValueError, OverflowError):
                     pass
@@ -570,8 +586,33 @@ class Fetcher:
     async def _render_once(self, url: str, call: _RenderCall, why: str) -> RawPage | Skip:
         """Render one page, retrying the statuses worth retrying."""
 
+        result = await self._render_in_browser(url, call, why)
+
+        if isinstance(result, Skip) and result.reason == skips.FETCH_FAILED:
+            if any(sign in result.detail for sign in _BROWSER_GONE):
+                # It crashed, or the system ended it to free memory.
+                await self._restart_browser(call.browser)
+                result = await self._render_in_browser(url, call, why)
+
+        return result
+
+    async def _restart_browser(self, lost: AsyncWebCrawler | None) -> None:
+        """Replace a browser that is gone, once for all the pages it was loading."""
+
+        async with self._restarting:
+            if self._crawler is not lost:
+                return
+            log.warning("The browser is gone; starting it again")
+            self._crawler = None
+            if lost is not None:
+                try:
+                    await asyncio.wait_for(lost.close(), timeout=15)
+                except Exception as exc:
+                    log.info("Closing the lost browser: %r", exc)
+            await self._start_browser()
+
+    async def _render_in_browser(self, url: str, call: _RenderCall, why: str) -> RawPage | Skip:
         limiter = await self._started_limiter()
-        assert self._crawler is not None
 
         host = urlsplit(url).netloc
 
@@ -582,15 +623,22 @@ class Fetcher:
 
             try:
                 async with limiter.slot(host):
+                    async with self._restarting:  # not while it is being replaced
+                        crawler = self._crawler
+                    if crawler is None:
+                        raise BrowserUnavailable("the browser could not be started again")
+                    call.browser = crawler
                     token = _render_call.set(call)
                     try:
-                        result = await self._crawler.arun(
+                        result = await crawler.arun(
                             url=url,
                             config=self._run_config,
                         )
                     finally:
                         _render_call.reset(token)
 
+            except BrowserUnavailable:
+                raise
             except Exception as exc:
                 log.warning("Crawl4AI raised for %s: %r", url, exc)
                 return Skip(url=url, reason=skips.FETCH_FAILED, detail=repr(exc))
@@ -811,8 +859,21 @@ class Fetcher:
         if self._crawler is not None or self.policy.render.mode == "never":
             return
 
+        await self._start_browser()
+
+    async def _start_browser(self) -> None:
         crawler = AsyncWebCrawler(config=self._browser_config)
-        await crawler.start()
+        try:
+            await crawler.start()
+        except Exception as exc:
+            said = str(exc)
+            if "playwright install" in said or "install-deps" in said:
+                # Short, and the command first: `engine status` shows only the start.
+                raise BrowserUnavailable(
+                    f"the browser is not installed for this user; run: {INSTALL_BROWSER}"
+                ) from exc
+            first = next(iter(said.strip().splitlines()), repr(exc))
+            raise BrowserUnavailable(f"the browser did not start: {first}") from exc
 
         strategy = getattr(crawler, "crawler_strategy", None)
         if strategy is not None:

@@ -15,5 +15,4 @@ dimensions: 0
 
 chunk:
   target_tokens: 350
-  overlap_tokens: 60
   min_tokens: 40

@@ -168,6 +168,11 @@ _COMMON_ENGLISH_WORDS = frozenset({
 
 _WORD_RE = re.compile(r"[a-zA-Z]{2,}")
 
+# In a long garbled text a few of these turn up by chance. Of 153 PDFs from two
+# universities, garbled ones had up to 1.0%, and English ones at least 1.6%
+# (a calendar that is all dates and labels), or 7% and more for prose.
+_MIN_COMMON_WORDS = 0.013
+
 
 def lacks_common_words(text: str, min_words: int = 20) -> bool:
     """Catches the specific failure mode font checks and is_garbled() both
@@ -187,7 +192,7 @@ def lacks_common_words(text: str, min_words: int = 20) -> bool:
     if len(words) < min_words:
         return False  # not enough Latin-alpha content to judge reliably
     hits = sum(1 for w in words if w in _COMMON_ENGLISH_WORDS)
-    return hits == 0
+    return hits / len(words) < _MIN_COMMON_WORDS
 
 # Bengali Unicode block. Used to exempt windows whose source lines contain
 # real Bengali script from the "no common English words" garbled check —
@@ -294,19 +299,44 @@ def has_garbled_paragraph(
             return True
 
     return False
-def extract_ocr(path: str, lang: str = "ben+eng", dpi: int = 300) -> tuple[str, list]:
+
+
+OCR_LANGUAGES = "ben+eng"
+
+
+def ocr_problem(lang: str = OCR_LANGUAGES) -> str:
+    """Why scans cannot be read on this machine, or "".
+
+    Without its Bangla data Tesseract does not fail: it reads Bangla as English
+    and returns nonsense, which would be indexed.
+    """
+    import os
+    import pytesseract
+
+    if os.name == "nt":
+        pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    advice = "install tesseract-ocr and tesseract-ocr-ben to read scanned PDFs"
+    try:
+        there = set(pytesseract.get_languages())
+    except Exception:
+        return f"Tesseract is not installed: {advice}"
+    if lacking := set(lang.split("+")) - there:
+        return f"Tesseract has no data for {', '.join(sorted(lacking))}: {advice}"
+    return ""
+
+
+def extract_ocr(path: str, lang: str = OCR_LANGUAGES, dpi: int = 300) -> tuple[str, list]:
     """Renders each page to an image via fitz (already a pdf.py dependency)
     and runs Tesseract. No text-layer trust involved, so font encoding
     tricks are irrelevant here. Tables aren't recovered — OCR gives you
     a flat text blob, not table structure."""
     import io
-    import os
     import fitz
     import pytesseract
     from PIL import Image
 
-    if os.name == "nt":
-        pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    if problem := ocr_problem(lang):
+        raise RuntimeError(problem)
 
     doc = fitz.open(path)
     matrix = fitz.Matrix(dpi / 72, dpi / 72)  # fitz default render is 72 DPI

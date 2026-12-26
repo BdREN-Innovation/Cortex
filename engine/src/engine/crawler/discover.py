@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from engine.crawler import recency
+
 # Linked files worth pulling down.
 DOCUMENT_EXTENSIONS = (
     ".pdf",
@@ -36,6 +38,16 @@ class Discovered:
 
     links: list[str] = field(default_factory=list)
     document_links: list[str] = field(default_factory=list)
+    # What the page says about each linked file: the link's words, and those of
+    # the table row or list item around it. A file's own name is often a hash.
+    document_labels: dict[str, str] = field(default_factory=dict)
+    # The date shown beside each link, and the page's own, as 2026-12-05.
+    link_dates: dict[str, str] = field(default_factory=dict)
+    published: str = ""
+    # What the page's list entry about each link says, for links of any kind.
+    link_titles: dict[str, str] = field(default_factory=dict)
+    # The page's own title and main heading.
+    heading: str = ""
     canonical_url: str = ""
     lang: str = "en"
 
@@ -63,6 +75,23 @@ def _candidate_links(soup: BeautifulSoup) -> list[str]:
                 found.extend(_SCRIPT_LINK.findall(tag[attribute]))
 
     return found
+
+
+def _document_labels(soup: BeautifulSoup, base_url: str) -> dict[str, str]:
+    labels: dict[str, list[str]] = {}
+
+    for tag in soup.find_all("a", href=True):
+        address = urljoin(base_url, tag["href"].strip())
+        if not is_document_url(address):
+            continue
+        row = tag.find_parent(["tr", "li"])
+        words = labels.setdefault(address, [])
+        for part in (tag, row):
+            text = part.get_text(" ", strip=True)[:200] if part else ""
+            if text and text not in words:
+                words.append(text)
+
+    return {address: " | ".join(words)[:400] for address, words in labels.items()}
 
 
 def discover(html: str, url: str) -> Discovered:
@@ -153,9 +182,19 @@ def discover(html: str, url: str) -> Discovered:
         if isinstance(html_lang, str) and html_lang.strip():
             lang = html_lang.strip()
 
+    headings = [soup.title, soup.find("h1")]
+
+    published = recency.page_date(soup)
+    dates, titles = recency.read_links(soup, base_url)
+
     return Discovered(
+        link_dates={address: day.isoformat() for address, day in dates.items()},
+        link_titles=titles,
+        published=published.isoformat() if published else "",
         links=links,
         document_links=document_links,
+        document_labels=_document_labels(soup, base_url),
+        heading=" | ".join(h.get_text(" ", strip=True)[:200] for h in headings if h),
         canonical_url=canonical_url,
         lang=lang,
     )

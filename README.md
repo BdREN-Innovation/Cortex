@@ -39,9 +39,8 @@ The first two targets are **cuet.ac.bd** and **bdren.net.bd**.
                              Team B                            Team C
 ```
 
-> **This repository is a scaffold, not a finished system.** Every function under
-> `engine/src/engine/` raises `NotImplementedError`. Three teams build it over
-> 15 days. The docstrings and the shared contracts are the specification.
+> To keep university sites indexed on a server, go to
+> [Run it on a server](#run-it-on-a-server).
 
 ---
 
@@ -91,6 +90,82 @@ covers how to add what you settle on and keep everyone in sync.
 uv run python scripts/progress.py     # 0/54 — this is the assignment
 uv run engine --help                  # the CLI wiring is already in place
 ```
+
+### Run it on a server
+
+`engine watch` crawls the sites in `engine/configs/sites.yaml` on their schedule and
+updates each site's search index after every crawl. On Ubuntu or Debian, as the user
+the service will run as, after [setting up the project](#set-up-the-project):
+
+```bash
+cd Cortex/engine
+uv sync --frozen
+uv run playwright install --with-deps chromium    # the crawler's browser; asks for sudo
+sudo apt install tesseract-ocr tesseract-ocr-ben libreoffice-writer libreoffice-calc libreoffice-impress
+cp .env.example .env && chmod 600 .env            # then fill in the keys below
+```
+
+Without `tesseract-ocr-ben`, Bangla scans are left out.
+
+| For | Needs in `.env` |
+|---|---|
+| CUET's index (keyword search over web pages) | nothing |
+| The indexes of BRUR, CMU and RMSTU (keyword search, web pages and files) | nothing |
+| BdREN's index | `COHERE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY` |
+| Answers about CUET (`configs/eval.cuet.yaml`) | `LLM_URL`, and `LLM_API_KEY` if that server wants one |
+| Answers about BdREN (`configs/eval.bdren.yaml`) | the keys of its index, and `GEMINI_API_KEY` |
+
+BRUR, CMU and RMSTU are off in `configs/sites.yaml`: set `enabled: true` once each
+university agrees. Set `enabled: false` in `configs/sites.yaml` for a site whose keys you do not have.
+The machine must reach the sites, and huggingface.co the first time it indexes.
+
+Try one site by hand first. A first full crawl of CUET takes a few hours:
+
+```bash
+uv run engine refresh cuet
+uv run engine ask "When was CUET established?" --index data/index/cuet/live --config configs/eval.cuet.yaml
+```
+
+Then let systemd keep it running. Put this in `/etc/systemd/system/cortex.service`,
+with your own user and folder:
+
+```ini
+[Unit]
+Description=Cortex: scheduled crawls and indexing
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=cortex
+WorkingDirectory=/home/cortex/Cortex/engine
+ExecStart=/home/cortex/Cortex/engine/.venv/bin/engine watch
+Restart=always
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=90
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now cortex
+uv run engine status
+```
+
+After every update of the code:
+
+```bash
+uv sync --frozen
+uv run playwright install --with-deps chromium
+sudo systemctl restart cortex
+```
+
+`engine status` exits with 1 when a job failed, is late, or needs a person, so any
+monitoring that can run a command can raise the alarm. The output of each site's
+latest job is in `data/schedule/`. Back up `data/`: older versions of pages exist
+nowhere else. Use one machine per `data/` folder.
 
 ### Scraped Data & Corpus Guide
 
@@ -445,7 +520,7 @@ Each becomes usable as the team that owns it finishes their part.
 | `engine crawl --config configs/crawl.<site>.yaml` | Capture a site → `pages.jsonl` + bytes | A |
 | `engine extract --run data/sites/<site>/<run>` | Bytes → `documents.jsonl` | B |
 | `engine index --documents <path> --site <site>` | Chunk, embed, store | B |
-| `engine ask "<question>" --index <dir>` | Answer with citations | B |
+| `engine ask "<question>" --index <dir>` | Answer with citations. `--graph <graph.sqlite>` answers people and department questions from the graph first; it also works without `--index` | B |
 | `engine eval --dataset <path> --index <dir>` | Scorecard | C |
 
 The whole chain against the bundled fixture site, which needs no network:

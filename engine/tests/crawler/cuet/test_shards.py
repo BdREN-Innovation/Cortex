@@ -146,7 +146,7 @@ def test_naming_one_portion_writes_only_that_portions_shard(tmp_path):
         == {"news-events"}
 
 
-def test_a_full_run_and_four_separate_runs_agree_byte_for_byte(tmp_path):
+def test_a_full_run_and_four_separate_runs_agree_byte_for_byte(tmp_path, monkeypatch):
     """What is on disk must not depend on how the tool was invoked.
 
     Without this, whether the corpus is reproducible depends on whether the
@@ -156,6 +156,8 @@ def test_a_full_run_and_four_separate_runs_agree_byte_for_byte(tmp_path):
     from engine.crawler.cuet import content
     from engine.crawler.cuet.builders import portion_names
 
+    # An empty portion is stamped with the clock, which may tick between the runs.
+    monkeypatch.setattr(content, "_now", lambda: "2026-09-09T00:00:00Z")
     together = tmp_path / "together"
     content.run(_dump(), together)
     one_by_one = tmp_path / "one-by-one"

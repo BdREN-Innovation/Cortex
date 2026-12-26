@@ -8,6 +8,7 @@ saying why everything else was left out.
 Raw HTML is preserved exactly as fetched. A normalized representation is used
 only for page-change detection so volatile HTML such as scripts, comments,
 nonces, and formatting differences do not create unnecessary change events.
+Every record carries its version, see versions.py.
 
 Turning captured bytes into documents is engine extract, which Team B owns.
 
@@ -21,21 +22,24 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 from collections import Counter
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field, replace
+from datetime import date, datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import yaml
-from bs4 import BeautifulSoup, Comment
 
 from engine.contracts.documents import CrawlManifest, CrawledPage, make_doc_id
-from engine.crawler import sitemap, skips
+from engine.contracts.jsonio import flush
+from engine.crawler import sitemap, skips, versions
 from engine.crawler.discover import discover, is_document_url
-from engine.crawler.fetcher import FetchPolicy, Fetcher
+from engine.crawler.fetcher import BrowserUnavailable, FetchPolicy, Fetcher
 from engine.crawler.frontier import Frontier, ScopeRules, canonicalize
+from engine.crawler.page_checks import page_problem
+from engine.crawler.recency import AgeLimit, RecentPolicy, page_number, parse_day
 from engine.crawler.render import RenderPolicy
 from engine.crawler.skips import Skip
 
@@ -96,6 +100,7 @@ class CrawlConfig:
     fetch: FetchPolicy = field(default_factory=FetchPolicy)
     assets: AssetPolicy = field(default_factory=AssetPolicy)
     sitemap: SitemapPolicy = field(default_factory=SitemapPolicy)
+    recent: RecentPolicy = field(default_factory=RecentPolicy)
 
     def __post_init__(self) -> None:
         # Without this an empty list would let the crawl follow links anywhere.
@@ -185,6 +190,7 @@ class CrawlConfig:
             fetch=FetchPolicy(**fetch_config, render=render),
             assets=AssetPolicy(**asset_config),
             sitemap=sitemap_policy,
+            recent=RecentPolicy(**(payload.get("recent") or {})),
         )
 
 
@@ -237,9 +243,10 @@ def _safe_filename(value: str, fallback: str = "asset") -> str:
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:
-    """Write dictionaries as one JSON object per line."""
+    """Write dictionaries as one JSON object per line, all of them or no file."""
 
-    with path.open("w", encoding="utf-8") as handle:
+    partial = path.with_name(path.name + ".part")
+    with partial.open("w", encoding="utf-8") as handle:
         for record in records:
             handle.write(
                 json.dumps(
@@ -249,6 +256,8 @@ def _write_jsonl(path: Path, records: list[dict]) -> None:
                 )
                 + "\n"
             )
+    flush(partial)
+    os.replace(partial, path)
 
 
 def _config_to_dict(config: CrawlConfig) -> dict:
@@ -278,6 +287,7 @@ def _config_to_dict(config: CrawlConfig) -> dict:
         },
         "render": asdict(config.fetch.render),
         "sitemap": asdict(config.sitemap),
+        "recent": asdict(config.recent),
     }
 
 
@@ -310,7 +320,25 @@ def _document_subfolder(url: str) -> str:
 
 
 
-def _document_filename(url: str, ordinal: int) -> str:
+# The extension for a file whose address has none, such as /file.php?id=7.
+_FILE_SUFFIXES = {
+    "application/pdf": ".pdf",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "text/csv": ".csv",
+}
+
+
+def _file_suffix(content_type: str) -> str:
+    """The extension for a Content-Type header, or "" if it is no kind of file we keep."""
+
+    return _FILE_SUFFIXES.get(content_type.split(";")[0].strip().lower(), "")
+
+
+def _document_filename(url: str, ordinal: int, content_type: str = "") -> str:
     """Create a safe filename for a downloaded document."""
 
     path = urlsplit(url).path
@@ -323,6 +351,9 @@ def _document_filename(url: str, ordinal: int) -> str:
         name,
         fallback=f"document-{ordinal}.bin",
     )
+
+    if not is_document_url(url):
+        name += _file_suffix(content_type)
 
     return f"{ordinal:04d}-{name}"
 
@@ -346,6 +377,42 @@ def _document_content_type(header: str, url: str) -> str:
     return media_type
 
 
+# One part in this many of a crawl's budget goes to addresses from earlier crawls.
+RECHECK_SHARE = 5
+# How many addresses already judged removed a crawl tries again, in case they are back.
+RECHECK_REMOVED = 50
+# The most files taken for each item that is asked for by itself.
+FILES_PER_ITEM = 5
+
+
+def _to_recheck(
+    previous: dict[str, versions.Version],
+    suspected: set[str],
+    removed: set[str],
+    checked: dict[str, str],
+    quick: bool,
+) -> tuple[list[tuple[str, versions.Version]], list[tuple[str, versions.Version]]]:
+    """Pages and files of earlier crawls to look at again: those a check has cast
+    doubt on, then the longest unchecked."""
+
+    due: tuple[list, list] = ([], [])
+    back: tuple[list, list] = ([], [])
+
+    for url, version in previous.items():
+        if not version.url or (quick and url not in suspected):
+            continue
+        (back if url in removed else due)[version.is_file].append((url, version))
+
+    def turn(item: tuple[str, versions.Version]) -> tuple[bool, str]:
+        url, version = item
+        return url not in suspected, checked.get(canonicalize(version.url), "")
+
+    return tuple(
+        sorted(due[kind], key=turn) + sorted(back[kind], key=turn)[:RECHECK_REMOVED]
+        for kind in (False, True)
+    )
+
+
 async def _download_document(
     fetcher: Fetcher,
     document_url: str,
@@ -353,6 +420,7 @@ async def _download_document(
     parent: CrawledPage,
     ordinal: int,
     docs_dir: Path,
+    previous: versions.Version | None = None,
 ) -> CrawledPage | Skip:
     """Download one linked file into docs/ and describe it as a CrawledPage.
 
@@ -366,13 +434,27 @@ async def _download_document(
     if isinstance(asset, Skip):
         return asset
 
+    if "html" in asset.content_type.lower() and asset.content.lstrip()[:1] == b"<":
+        problem, _detail = page_problem(asset.content.decode("utf-8", errors="replace"), 0)
+        return Skip(
+            url=document_url,
+            reason=skips.BLOCKED if problem == skips.BLOCKED else skips.SOFT_404,
+            status=asset.status,
+            detail="a web page came back instead of the file",
+        )
+
     subfolder = _document_subfolder(document_url)
-    filename = _document_filename(document_url, ordinal)
+    filename = _document_filename(document_url, ordinal, asset.content_type)
     document_path = docs_dir / subfolder / filename
 
+    digest = hashlib.sha256(asset.content).hexdigest()
+
     try:
-        document_path.parent.mkdir(parents=True, exist_ok=True)
-        document_path.write_bytes(asset.content)
+        versions.save(
+            document_path,
+            asset.content,
+            versions.copy_of(docs_dir.parent.parent, previous, digest),
+        )
 
     except OSError as exc:
         log.exception("Failed to save document %s", document_url)
@@ -398,7 +480,7 @@ async def _download_document(
         meta={
             "source": "document",
             "bytes": len(asset.content),
-            "content_sha256": hashlib.sha256(asset.content).hexdigest(),
+            "content_sha256": digest,
             "elapsed_ms": asset.elapsed_ms,
             "fetcher": "httpx",
             "final_url": asset.url,
@@ -406,331 +488,12 @@ async def _download_document(
     )
 
 
-def _sha256(value: str) -> str:
-    """Return SHA-256 for a UTF-8 string."""
-
-    return hashlib.sha256(
-        value.encode(
-            "utf-8",
-            errors="replace",
-        )
-    ).hexdigest()
-
-
-def _normalize_html_for_change_detection(html: str) -> str:
-    """Create a stable representation of HTML for change detection.
-
-    Raw HTML is never modified on disk.
-
-    The normalized representation removes common volatile content that can
-    change between requests even when the useful page itself has not changed.
-
-    This is crawler-level change detection only. It is not semantic document
-    extraction, which belongs to Team B.
-    """
-
-    try:
-        soup = BeautifulSoup(
-            html,
-            "html.parser",
-        )
-
-        # Scripts/styles commonly contain timestamps, analytics identifiers,
-        # generated bundles, session information, and other volatile values.
-        for tag in soup.find_all(
-            [
-                "script",
-                "style",
-                "noscript",
-            ]
-        ):
-            tag.decompose()
-
-        # HTML comments can contain build timestamps or server-side debug data.
-        for comment in soup.find_all(
-            string=lambda value: isinstance(
-                value,
-                Comment,
-            )
-        ):
-            comment.extract()
-
-        # Remove attributes that are commonly generated per request/session.
-        volatile_attributes = {
-            "nonce",
-            "integrity",
-            "crossorigin",
-        }
-
-        for tag in soup.find_all(True):
-            for attribute in list(
-                tag.attrs.keys()
-            ):
-                attribute_lower = (
-                    attribute.lower()
-                )
-
-                if (
-                    attribute_lower
-                    in volatile_attributes
-                ):
-                    del tag.attrs[attribute]
-
-                    continue
-
-                # Framework-generated IDs frequently change without the
-                # actual page content changing.
-                if attribute_lower in {
-                    "data-reactid",
-                    "data-reactroot",
-                }:
-                    del tag.attrs[attribute]
-
-        normalized = str(soup)
-
-        # Whitespace differences caused by rendering/template formatting
-        # should not count as content changes.
-        normalized = re.sub(
-            r">\s+<",
-            "><",
-            normalized,
-        )
-
-        normalized = re.sub(
-            r"\s+",
-            " ",
-            normalized,
-        )
-
-        return normalized.strip()
-
-    except Exception as exc:
-        log.warning(
-            "HTML normalization failed; "
-            "using whitespace normalization only: %s",
-            exc,
-        )
-
-        return re.sub(
-            r"\s+",
-            " ",
-            html,
-        ).strip()
-
-
-def _raw_content_hash(html: str) -> str:
-    """Hash the exact raw HTML."""
-
-    return _sha256(html)
-
-
-def _normalized_content_hash(html: str) -> str:
-    """Hash normalized HTML for change detection."""
-
-    normalized = (
-        _normalize_html_for_change_detection(
-            html
-        )
-    )
-
-    return _sha256(normalized)
-
-
-def _load_previous_page_hashes(
-    out_root: str | Path,
-    site: str,
-    current_run_id: str,
-) -> dict[str, str]:
-    """Load normalized hashes from the latest useful previous crawl.
-
-    If the previous run predates normalized hashing, its saved raw HTML is
-    loaded and normalized on the fly. This lets existing crawl data become
-    the baseline without requiring another full reset crawl.
-    """
-
-    site_dir = (
-        Path(out_root)
-        / "sites"
-        / site
-    )
-
-    if not site_dir.exists():
-        return {}
-
-    try:
-        previous_runs = sorted(
-            (
-                path
-                for path in site_dir.iterdir()
-                if path.is_dir()
-                and path.name != current_run_id
-            ),
-            key=lambda path: path.name,
-            reverse=True,
-        )
-
-    except OSError as exc:
-        log.warning(
-            "Could not inspect previous runs "
-            "for site %s: %s",
-            site,
-            exc,
-        )
-
-        return {}
-
-    for previous_run in previous_runs:
-        pages_path = (
-            previous_run
-            / "pages.jsonl"
-        )
-
-        if not pages_path.exists():
-            continue
-
-        hashes: dict[str, str] = {}
-
-        try:
-            with pages_path.open(
-                "r",
-                encoding="utf-8",
-            ) as handle:
-
-                for line in handle:
-                    line = line.strip()
-
-                    if not line:
-                        continue
-
-                    try:
-                        record = json.loads(
-                            line
-                        )
-
-                    except json.JSONDecodeError:
-                        continue
-
-                    canonical_url = (
-                        record.get(
-                            "canonical_url"
-                        )
-                    )
-
-                    if not canonical_url:
-                        continue
-
-                    # Downloaded files have rows too, but no HTML to compare.
-                    if "html" not in str(
-                        record.get("content_type") or "text/html"
-                    ):
-                        continue
-
-                    try:
-                        canonical_key = (
-                            canonicalize(
-                                str(
-                                    canonical_url
-                                )
-                            )
-                        )
-
-                    except ValueError:
-                        continue
-
-                    meta = (
-                        record.get("meta")
-                        or {}
-                    )
-
-                    # Preferred path: previous run already has normalized
-                    # change-detection hashes.
-                    normalized_hash = (
-                        meta.get(
-                            "normalized_content_sha256"
-                        )
-                    )
-
-                    if normalized_hash:
-                        hashes[
-                            canonical_key
-                        ] = str(
-                            normalized_hash
-                        )
-
-                        continue
-
-                    # Compatibility path for our previous implementation:
-                    # derive a normalized hash from saved raw HTML.
-                    content_path = (
-                        record.get(
-                            "content_path"
-                        )
-                    )
-
-                    if not content_path:
-                        continue
-
-                    raw_html_path = (
-                        previous_run
-                        / str(content_path)
-                    )
-
-                    if not raw_html_path.exists():
-                        continue
-
-                    try:
-                        previous_html = (
-                            raw_html_path.read_text(
-                                encoding="utf-8",
-                                errors="replace",
-                            )
-                        )
-
-                    except OSError:
-                        continue
-
-                    hashes[
-                        canonical_key
-                    ] = (
-                        _normalized_content_hash(
-                            previous_html
-                        )
-                    )
-
-        except OSError as exc:
-            log.warning(
-                "Could not read previous crawl %s: %s",
-                pages_path,
-                exc,
-            )
-
-            continue
-
-        if hashes:
-            log.info(
-                "Loaded %d normalized page hashes "
-                "from previous run %s",
-                len(hashes),
-                previous_run.name,
-            )
-
-            return hashes
-
-    log.info(
-        "No previous page hashes found "
-        "for site %s",
-        site,
-    )
-
-    return {}
-
-
 def _page_address(canonical_tag: str, page_url: str, rules: ScopeRules) -> str:
     """Which address identifies a page: its canonical tag, unless that is a mistake.
 
     Many sites put one fixed canonical tag in a shared template, naming the home
     page or a development host. Believing it would make every page a duplicate of
-    the first.
+    the first. Page 2 of a list often names page 1, and has entries of its own.
     """
 
     if not canonical_tag or urlsplit(page_url).fragment:
@@ -739,20 +502,69 @@ def _page_address(canonical_tag: str, page_url: str, rules: ScopeRules) -> str:
     if rules.out_of_scope_reason(canonical_tag, 0) is not None:
         return page_url
 
+    if (page_number(page_url)[1] or 1) > 1 and page_number(canonical_tag)[1] is None:
+        return page_url
+
     names_home = urlsplit(canonical_tag).path in {"", "/"} and not urlsplit(canonical_tag).query
     is_home = urlsplit(page_url).path in {"", "/", "/index.html", "/index.php", "/home"}
 
     return page_url if names_home and not is_home else canonical_tag
 
 
+def _why_old(day: date | None, stated: str) -> str:
+    if stated:
+        return ""
+    if day:
+        return f"no date, but not changed since {day}"
+    return "a further page of a list that is already too old"
+
+
+def _stamp_day(meta: dict, ages: AgeLimit, dated: bool, addresses: list[str]) -> None:
+    """Record when an item was posted: the latest day known for any of its addresses.
+
+    `dated` tells an item whose day is not known yet, which a later crawl may
+    find out, from a page or file that has none, such as a fee table.
+    """
+
+    days = []
+    for url in addresses if dated else []:
+        try:
+            days.append(ages.published(canonicalize(url), url))
+        except ValueError:
+            continue
+    day = max(filter(None, days), default=None)
+    meta.update(dated=dated, published=day.isoformat() if day else "")
+
+
 async def crawl_async(
     config: CrawlConfig,
     out_root: str | Path = "data",
     run_id: str | None = None,
+    quick: bool = False,
+    only: dict[str, str] | None = None,
 ) -> Path:
-    """Capture one site asynchronously and write its crawl artifacts."""
+    """Capture one site asynchronously and write its crawl artifacts.
 
-    if not config.seeds:
+    With `quick`, only the seeds are visited, plus links on them that no earlier
+    crawl has seen.
+
+    With `only`, nothing but those pages and files is captured, however old, and
+    the files that such a page links to. It maps each address to the page that
+    links to it.
+    """
+
+    if only is not None:
+        config = replace(
+            config,
+            seeds=[url for url in only if not is_document_url(url)],
+            max_depth=0,
+            max_pages=len(only),
+            sitemap=SitemapPolicy(enabled=False),
+            recent=RecentPolicy(days=0, sections=config.recent.sections),
+            assets=replace(config.assets, max_documents=len(only) * FILES_PER_ITEM),
+        )
+
+    if not config.seeds and not only:
         raise ValueError(
             "Crawl configuration has no seeds"
         )
@@ -771,14 +583,6 @@ async def crawl_async(
         run_id
         or _make_run_id(
             config.site
-        )
-    )
-
-    previous_page_hashes = (
-        _load_previous_page_hashes(
-            out_root=out_root,
-            site=config.site,
-            current_run_id=run_id,
         )
     )
 
@@ -802,6 +606,67 @@ async def crawl_async(
         exist_ok=True,
     )
 
+    previous_versions = versions.latest(run_dir.parent, exclude_run_id=run_id)
+    known = versions.known_addresses(run_dir.parent, exclude_run_id=run_id) if quick else set()
+
+    # Captured earlier, and to be looked at again even if nothing links to them
+    # now. Without this, a page the site has removed would never be noticed.
+    suspected, removed = versions.removals(run_dir.parent, exclude_run_id=run_id)
+    # A link to a page that was gone is news again: the page may be back.
+    known -= removed | {
+        canonicalize(previous_versions[url].url)
+        for url in removed & previous_versions.keys()
+        if previous_versions[url].url
+    }
+    checked = versions.last_checked(run_dir.parent, exclude_run_id=run_id)
+    recheck_pages, recheck_files = _to_recheck(
+        previous_versions, suspected, removed, checked, quick
+    )
+    if only is not None:
+        recheck_pages, recheck_files = [], []
+    ages = AgeLimit(config.recent, _utcnow().date())
+    for url, day in versions.known_dates(run_dir.parent, exclude_run_id=run_id).items():
+        ages.saw(url, parse_day(day))
+    for url, version in previous_versions.items():
+        # Only files: an old page may be a list, which has new items all the time.
+        if version.is_file:
+            ages.existed(url, parse_day(version.first_seen))
+    if only is not None:
+        # Their menus link to files of the site at large, which are not wanted. What
+        # only a list of notices has linked may well be an item's attachment.
+        known = set(previous_versions)
+        for _run, page_url, record in versions.all_captures(run_dir.parent):
+            if not ages.sections.covers(page_url):
+                known |= versions.linked_from(page_url, record, files_only=True)
+        known -= {canonicalize(url) for url in only}
+
+    # What a check has cast doubt on is asked for again, however old it is.
+    doubted = suspected | removed
+
+    def is_old(url: str, version: versions.Version) -> bool:
+        return url not in doubted and bool(
+            ages.too_old(
+                url,
+                version.url,
+                listed_on=str(version.record.get("parent_url") or ""),
+                is_file=version.is_file,
+            )
+        )
+
+    # Past the age limit an item is only looked at to see if it is still there. No
+    # more of them in one crawl than this, or it would download them all again.
+    old_pages_left = config.max_pages // RECHECK_SHARE
+    old_files_left = config.assets.max_documents // RECHECK_SHARE
+    # Part of each budget is theirs. On a site with more links than budget they
+    # would otherwise never get a turn, and removed pages would stay for ever.
+    reserved_pages = min(len(recheck_pages), config.max_pages // RECHECK_SHARE)
+    reserved_files = min(len(recheck_files), config.assets.max_documents // RECHECK_SHARE)
+    # Address -> the pages it has stood for: itself, and any fetched from it.
+    captured_from: dict[str, set[str]] = {url: {url} for url in previous_versions}
+    for url, version in previous_versions.items():
+        if version.url:
+            captured_from.setdefault(canonicalize(version.url), set()).add(url)
+
     started_at = _utcnow()
 
     rules = ScopeRules(
@@ -815,6 +680,60 @@ async def crawl_async(
         config.seeds,
         rules,
     )
+
+    def is_known(base_url: str, link: str) -> bool:
+        """True for a link a quick check has no reason to follow."""
+        try:
+            return canonicalize(urljoin(base_url, link)) in known
+        except ValueError:
+            return False
+
+    seeds = {canonicalize(seed) for seed in config.seeds}
+    # Links left alone for their age, by canonical URL.
+    aged: dict[str, Skip] = {}
+    aged_files: dict[str, Skip] = {}
+    # What pages call the items they link to, by canonical URL.
+    titles: dict[str, list[str]] = {}
+    # Doubted items that this crawl asked for in spite of their age.
+    asked_again: set[str] = set()
+
+    def is_aged(url: str, parent_url: str, depth: int) -> bool:
+        """True, and noted, for an item or a further page of a list that is too old."""
+        try:
+            key = canonicalize(url)
+        except ValueError:
+            return False
+        if key in asked_again or not rules.in_scope(key, 0):
+            return False
+        # A page the config names is wanted, unless it is only page 7 of a list.
+        day = None if key in seeds else ages.too_old(key, key)
+        if day is None and not ages.past_the_end(key):
+            # It may have been left out before a page showed its date.
+            aged.pop(key, None)
+            return False
+        if key not in written_canonical_urls:
+            aged[key] = Skip(
+                url=key,
+                reason=skips.TOO_OLD,
+                detail=_why_old(day, ages.stated(key, key)),
+                parent_url=parent_url,
+                depth=depth,
+                published=ages.stated(key, key),
+            )
+        return True
+
+    def follow(base_url: str, links: list[str], depth: int) -> None:
+        wanted = []
+        for link in links:
+            if is_known(base_url, link):
+                continue
+            try:
+                url = urljoin(base_url, link.strip())
+            except ValueError:
+                url = ""
+            if not url or not is_aged(url, base_url, depth + 1):
+                wanted.append(link)
+        frontier.add_links(base_url, wanted, depth)
 
     def skip_page(
         url: str,
@@ -840,6 +759,7 @@ async def crawl_async(
     written_canonical_urls: set[str] = set()
 
     sitemap_found = 0
+    file_changes: Counter[str] = Counter()
     pages_fetched = 0
     pages_written = 0
     pages_skipped = 0
@@ -867,6 +787,7 @@ async def crawl_async(
             # thousands of news posts, which would use up the page budget before
             # the pages the site's own menu points to.
             sitemap_urls: list[str] = []
+            last_changed: dict[str, str] = {}
 
             if config.sitemap.enabled:
                 # include_patterns describe pages, so only the domain applies to
@@ -880,7 +801,13 @@ async def crawl_async(
                         lambda url: own_domains.in_scope(url, 0),
                         max_files=config.sitemap.max_files,
                         max_urls=config.sitemap.max_urls,
+                        changed=last_changed,
                     )
+                    for url, day in last_changed.items():
+                        try:
+                            ages.existed(canonicalize(url), parse_day(day))
+                        except ValueError:
+                            continue
 
                 except Exception as exc:
                     errors.append({"stage": "sitemap", "error": repr(exc)})
@@ -892,15 +819,138 @@ async def crawl_async(
                 """Queue the sitemap's pages. Linked files keep their own route."""
                 while sitemap_urls:
                     url = sitemap_urls.pop(0)
-                    if not is_document_url(url):
+                    if not is_document_url(url) and not is_aged(url, "sitemap", 1):
                         frontier.add(url, 1, parent_url="sitemap")
+
+            # Linked files there was no room for: address, linking page, skip record.
+            turned_away: dict[str, tuple[str, CrawledPage, Skip]] = {}
+
+            async def keep_file(
+                document_url: str, document_key: str, parent: CrawledPage, posted: str = ""
+            ) -> None:
+                """Download one file and record what came of it.
+
+                `posted` is the day an earlier crawl gave it, if this one finds none.
+                """
+                nonlocal documents_saved
+                earlier = previous_versions.get(document_key)
+
+                try:
+                    outcome = await _download_document(
+                        fetcher,
+                        document_url,
+                        document_key,
+                        parent,
+                        documents_saved + 1,
+                        docs_dir,
+                        earlier,
+                    )
+                except Exception as exc:
+                    log.exception("Failed to fetch document %s", document_url)
+                    outcome = Skip(
+                        url=document_url, reason=skips.FETCH_FAILED, detail=repr(exc)
+                    )
+
+                if isinstance(outcome, Skip):
+                    outcome.parent_url = parent.canonical_url
+                    outcome.depth = parent.depth + 1
+                    failed_documents.append(outcome)
+
+                    stage = {
+                        skips.FETCH_FAILED: "fetch_document",
+                        skips.WRITE_FAILED: "write_document",
+                    }.get(outcome.reason)
+                    if stage:
+                        errors.append(
+                            {"url": document_url, "stage": stage, "error": outcome.detail}
+                        )
+                    return
+
+                documents_saved += 1
+                linked_on = [url for url in (parent.url, parent.canonical_url) if url]
+                _stamp_day(
+                    outcome.meta, ages,
+                    any(ages.sections.covers(url) for url in [document_url, *linked_on]),
+                    [document_key, document_url],
+                )
+                if outcome.meta["dated"] and not outcome.meta["published"]:
+                    # What is attached to a notice is as old as the notice.
+                    on_items = [url for url in linked_on if ages.sections.is_item(url)]
+                    _stamp_day(outcome.meta, ages, True, on_items)
+                if posted and not outcome.meta["published"]:
+                    outcome.meta.update(dated=True, published=posted)
+                file_status = versions.stamp(
+                    outcome.meta,
+                    outcome.meta["content_sha256"],
+                    earlier,
+                    run_id,
+                    outcome.fetched_at,
+                )
+                file_changes[file_status] += 1
+                assets_saved[document_url] = outcome.content_path
+                # The row goes in straight after the download, next to the page
+                # that linked the file.
+                pages.append(outcome)
+                log.info("Saved document %s -> %s", document_url, outcome.content_path)
+
+            for url, parent_url in (only or {}).items():
+                if is_document_url(url) and rules.in_scope(url, 0):
+                    documents_seen.add(canonicalize(url))
+                    # Only its address and depth are used, to describe the file.
+                    parent = CrawledPage(
+                        page_id="", url=parent_url, canonical_url=parent_url, status=0,
+                        content_type="", content_path="", fetched_at="",
+                    )
+                    await keep_file(url, canonicalize(url), parent)
+
+            async def keep_unnamed_file(url: str, depth: int) -> None:
+                """Save what looked like a page and turned out to be a file."""
+                parent_url = frontier.parent_of(url)
+                posted = ages.too_old(url, url, listed_on=parent_url, is_file=True)
+
+                if posted:
+                    stated = ages.stated(url, url)
+                    aged_files.setdefault(
+                        url,
+                        Skip(
+                            url=url,
+                            reason=skips.TOO_OLD,
+                            detail=_why_old(posted, stated),
+                            parent_url=parent_url,
+                            depth=depth,
+                            published=stated,
+                        ),
+                    )
+                    return
+
+                documents_seen.add(url)
+                # Only its address and depth are used, to describe the file.
+                parent = CrawledPage(
+                    page_id="", url=parent_url, canonical_url=parent_url, status=0,
+                    content_type="", content_path="", fetched_at="", depth=max(depth - 1, 0),
+                )
+
+                if documents_saved < config.assets.max_documents - reserved_files:
+                    await keep_file(url, url, parent)
+                    return
+
+                outcome = Skip(
+                    url=url,
+                    reason=skips.MAX_DOCUMENTS,
+                    detail=f"assets.max_documents is {config.assets.max_documents}",
+                    parent_url=parent_url,
+                    depth=depth,
+                )
+                failed_documents.append(outcome)
+                turned_away[url] = (url, parent, outcome)
+
+            # Earlier pages whose own address was just asked for. If that did not
+            # bring them back, the address they were once found at is asked too.
+            second_tries: list[tuple[str, versions.Version]] = []
 
             while pages_fetched < config.max_pages:
                 if not frontier:
                     use_sitemap()
-
-                if not frontier:
-                    break
 
                 remaining = (
                     config.max_pages
@@ -916,16 +966,53 @@ async def crawl_async(
                     tuple[str, int]
                 ] = []
 
-                while (
-                    frontier
-                    and len(batch)
-                    < batch_size
-                ):
-                    batch.append(
-                        frontier.pop()
-                    )
+                # Decided for the whole batch: while it runs, its links are not
+                # known yet, and they come before earlier pages.
+                recheck_now = (
+                    not frontier or pages_fetched >= config.max_pages - reserved_pages
+                )
+                # Pages whose own address did not answer: try where they were found.
+                recheck_pages[:0] = second_tries
+                second_tries = []
+
+                while len(batch) < batch_size:
+                    if recheck_pages and recheck_now:
+                        url, version = recheck_pages.pop(0)
+                        if url in written_canonical_urls:
+                            continue
+                        linked = {url, canonicalize(version.url)} & aged.keys()
+                        if linked and url not in doubted:
+                            continue  # still linked, so still there
+                        if is_old(url, version):
+                            if not old_pages_left:
+                                continue
+                            old_pages_left -= 1
+                        for address in linked:
+                            asked_again.add(address)
+                            del aged[address]
+                        # At its own depth. Any less, and every crawl would
+                        # follow links deeper into the site than the last.
+                        depth = min(int(version.record.get("depth") or 0), config.max_depth)
+                        own = frontier.take(url, depth, "earlier crawl")
+                        if own:
+                            batch.append(own)
+                            if canonicalize(version.url) != url:
+                                second_tries.append((url, version))
+                            continue
+                        earlier = frontier.take(version.url, depth, "earlier crawl")
+                        if earlier:
+                            batch.append(earlier)
+                    elif frontier:
+                        url, depth = frontier.pop()
+                        # Its date may have turned up while it was waiting.
+                        if not is_aged(url, frontier.parent_of(url), depth):
+                            batch.append((url, depth))
+                    else:
+                        break
 
                 if not batch:
+                    if frontier or sitemap_urls or recheck_pages:
+                        continue
                     break
 
                 batch_urls = [
@@ -944,6 +1031,9 @@ async def crawl_async(
                     results = await fetcher.fetch_many(
                         batch_urls
                     )
+
+                except BrowserUnavailable:
+                    raise  # ends the crawl, which then counts as failed
 
                 except Exception as exc:
                     pages_skipped += len(
@@ -976,6 +1066,16 @@ async def crawl_async(
                     batch,
                     results,
                 ):
+                    if (
+                        isinstance(result, Skip)
+                        and result.reason == skips.NOT_HTML
+                        and _file_suffix(result.detail)
+                        and config.assets.download_documents
+                    ):
+                        if batch_url not in documents_seen:
+                            await keep_unnamed_file(batch_url, depth)
+                        continue
+
                     if isinstance(result, Skip):
                         pages_skipped += 1
 
@@ -984,13 +1084,20 @@ async def crawl_async(
                         )
                         result.depth = depth
 
+                        if result.url != batch_url:
+                            # Sent on to a "not found" page: it is the address
+                            # asked for that is gone.
+                            result.detail = f"{result.detail} at {result.url}".strip()
+                            result.url = batch_url
+
                         skipped_pages.append(result)
 
-                        frontier.add_links(batch_url, result.links, depth)
+                        follow(batch_url, result.links, depth)
 
                         continue
 
                     raw_page = result
+                    earlier_urls = captured_from.get(batch_url, set())
 
                     if raw_page.url != batch_url:
                         # Redirected. The content belongs to the final address,
@@ -1000,7 +1107,10 @@ async def crawl_async(
                         if scope_reason is not None:
                             pages_skipped += 1
                             skip_page(
-                                batch_url, depth, scope_reason, f"redirected to {raw_page.url}"
+                                batch_url,
+                                depth,
+                                skips.MOVED if earlier_urls or only is not None else scope_reason,
+                                f"redirected to {raw_page.url}",
                             )
                             continue
 
@@ -1086,15 +1196,25 @@ async def crawl_async(
 
                             continue
 
+                    moved = raw_page.url != batch_url and (
+                        bool(earlier_urls - {canonical_url}) or only is not None
+                    )
+
+                    if moved:
+                        skip_page(
+                            batch_url, depth, skips.MOVED, f"redirected to {raw_page.url}"
+                        )
+
                     if canonical_url in written_canonical_urls:
                         pages_skipped += 1
 
-                        skip_page(
-                            batch_url,
-                            depth,
-                            skips.DUPLICATE,
-                            f"{canonical_url} was already captured",
-                        )
+                        if not moved:
+                            skip_page(
+                                batch_url,
+                                depth,
+                                skips.DUPLICATE,
+                                f"{canonical_url} was already captured",
+                            )
 
                         log.info(
                             "Skipping duplicate "
@@ -1103,7 +1223,7 @@ async def crawl_async(
                         )
 
                         try:
-                            frontier.add_links(
+                            follow(
                                 raw_page.url,
                                 discovered.links,
                                 depth,
@@ -1128,30 +1248,53 @@ async def crawl_async(
 
                         continue
 
-                    raw_hash = _raw_content_hash(
-                        raw_page.html
+                    for link, title in discovered.link_titles.items():
+                        try:
+                            key = canonicalize(link)
+                        except ValueError:
+                            continue
+                        if title not in titles.setdefault(key, []):
+                            titles[key].append(title)
+
+                    for link, day in discovered.link_dates.items():
+                        try:
+                            ages.saw(canonicalize(link), parse_day(day))
+                        except ValueError:
+                            continue
+                    ages.read_list(
+                        raw_page.url,
+                        [
+                            day
+                            for link, shown in discovered.link_dates.items()
+                            if (is_document_url(link) or ages.sections.is_item(link))
+                            and (day := parse_day(shown))
+                        ],
                     )
 
-                    normalized_hash = (
-                        _normalized_content_hash(
-                            raw_page.html
-                        )
+                    # Its own date is only known now. An item captured before
+                    # stays: this visit was to see whether it is still there.
+                    is_item = ages.sections.is_item(canonical_url) or (
+                        # Its canonical tag may name it as an ordinary page.
+                        ages.sections.is_item(raw_page.url)
+                        and not ages.sections.covers(canonical_url)
                     )
+                    if is_item:
+                        # A list may link it by another address than its own.
+                        names = {batch_url, canonicalize(raw_page.url), canonical_url}
+                        stated = [day for name in names if (day := ages.published(name, name))]
+                        for name in names:
+                            ages.saw(
+                                name, max(stated) if stated else parse_day(discovered.published)
+                            )
+                        if canonical_url not in previous_versions and is_aged(
+                            canonical_url, frontier.parent_of(batch_url), depth
+                        ):
+                            is_aged(batch_url, frontier.parent_of(batch_url), depth)
+                            pages_skipped += 1
+                            continue
 
-                    previous_normalized_hash = (
-                        previous_page_hashes.get(
-                            canonical_url
-                        )
-                    )
-
-                    if previous_normalized_hash is None:
-                        change_status = "new"
-
-                    elif previous_normalized_hash == normalized_hash:
-                        change_status = "unchanged"
-
-                    else:
-                        change_status = "changed"
+                    page_print = versions.fingerprint(raw_page.html)
+                    previous_version = previous_versions.get(canonical_url)
 
                     page_id = make_doc_id(
                         canonical_url
@@ -1180,10 +1323,12 @@ async def crawl_async(
                     )
 
                     try:
-                        # Raw bytes/content remain untouched for downstream.
-                        html_path.write_text(
-                            raw_page.html,
-                            encoding="utf-8",
+                        # Raw bytes/content remain untouched for downstream. A page
+                        # that says the same as before keeps the earlier copy.
+                        saved = versions.save(
+                            html_path,
+                            raw_page.html.encode("utf-8", errors="replace"),
+                            versions.copy_of(run_dir.parent, previous_version, page_print),
                         )
 
                     except OSError as exc:
@@ -1273,24 +1418,22 @@ async def crawl_async(
                                 "X-Cortex-Render-Notes", ""
                             ),
 
-                            # Kept for compatibility with the first
-                            # change-detection implementation.
-                            "content_sha256": (
-                                raw_hash
-                            ),
-
-                            "raw_content_sha256": (
-                                raw_hash
-                            ),
-
-                            "normalized_content_sha256": (
-                                normalized_hash
-                            ),
-
-                            "change_status": (
-                                change_status
-                            ),
+                            "content_sha256": hashlib.sha256(saved).hexdigest(),
+                            "heading": discovered.heading,
+                            "document_labels": discovered.document_labels,
                         },
+                    )
+
+                    _stamp_day(
+                        page_record.meta, ages, is_item, [canonical_url, raw_page.url, batch_url]
+                    )
+
+                    change_status = versions.stamp(
+                        page_record.meta,
+                        page_print,
+                        previous_version,
+                        run_id,
+                        page_record.fetched_at,
                     )
 
                     pages.append(
@@ -1312,14 +1455,14 @@ async def crawl_async(
                         pages_unchanged += 1
 
                     log.debug(
-                        "Normalized change status: "
+                        "Change status: "
                         "%s -> %s",
                         canonical_url,
                         change_status,
                     )
 
                     try:
-                        frontier.add_links(
+                        follow(
                             raw_page.url,
                             discovered.links,
                             depth,
@@ -1352,17 +1495,36 @@ async def crawl_async(
                             except ValueError:
                                 document_key = document_url
 
-                            if document_key in documents_seen:
+                            if document_key in documents_seen or document_key in known:
                                 continue
-
-                            documents_seen.add(document_key)
-
-                            outcome: CrawledPage | Skip
 
                             scope_reason = rules.out_of_scope_reason(
                                 document_url,
                                 0,
                             )
+                            posted = ages.too_old(
+                                document_key, document_url, listed_on=raw_page.url, is_file=True
+                            )
+                            if posted and scope_reason is None:
+                                # Not the last word: a page that is no list of
+                                # notices may link the same file.
+                                aged_files.setdefault(
+                                    document_key,
+                                    Skip(
+                                        url=document_url,
+                                        reason=skips.TOO_OLD,
+                                        detail=_why_old(
+                                            posted, ages.stated(document_key, document_url)
+                                        ),
+                                        parent_url=canonical_url,
+                                        depth=depth + 1,
+                                        published=ages.stated(document_key, document_url),
+                                    ),
+                                )
+                                continue
+
+                            documents_seen.add(document_key)
+                            aged_files.pop(document_key, None)
 
                             if scope_reason is not None:
                                 outcome = Skip(
@@ -1372,7 +1534,7 @@ async def crawl_async(
 
                             elif (
                                 documents_saved
-                                >= config.assets.max_documents
+                                >= config.assets.max_documents - reserved_files
                             ):
                                 outcome = Skip(
                                     url=document_url,
@@ -1384,69 +1546,61 @@ async def crawl_async(
                                 )
 
                             else:
-                                try:
-                                    outcome = await _download_document(
-                                        fetcher,
-                                        document_url,
-                                        document_key,
-                                        page_record,
-                                        documents_saved + 1,
-                                        docs_dir,
-                                    )
-
-                                except Exception as exc:
-                                    log.exception(
-                                        "Failed to fetch "
-                                        "document %s",
-                                        document_url,
-                                    )
-
-                                    outcome = Skip(
-                                        url=document_url,
-                                        reason=skips.FETCH_FAILED,
-                                        detail=repr(exc),
-                                    )
-
-                            if isinstance(outcome, Skip):
-                                outcome.parent_url = canonical_url
-                                outcome.depth = depth + 1
-
-                                failed_documents.append(outcome)
-
-                                if outcome.reason in (
-                                    skips.FETCH_FAILED,
-                                    skips.WRITE_FAILED,
-                                ):
-                                    errors.append(
-                                        {
-                                            "url": document_url,
-                                            "stage": (
-                                                "fetch_document"
-                                                if outcome.reason
-                                                == skips.FETCH_FAILED
-                                                else "write_document"
-                                            ),
-                                            "error": outcome.detail,
-                                        }
-                                    )
-
+                                await keep_file(document_url, document_key, page_record)
                                 continue
 
-                            documents_saved += 1
+                            outcome.parent_url = canonical_url
+                            outcome.depth = depth + 1
+                            failed_documents.append(outcome)
 
-                            assets_saved[
-                                document_url
-                            ] = outcome.content_path
+                            if outcome.reason == skips.MAX_DOCUMENTS:
+                                turned_away[document_key] = (document_url, page_record, outcome)
 
-                            # The row goes in straight after the download,
-                            # next to the page that linked the file.
-                            pages.append(outcome)
+            async def recheck(limit: int) -> None:
+                """Look at earlier files again, until `limit` files are saved."""
+                nonlocal old_files_left
+                while (
+                    recheck_files
+                    and documents_saved < limit
+                    and config.assets.download_documents
+                ):
+                    document_key, version = recheck_files.pop(0)
+                    if not rules.in_scope(version.url, 0):
+                        continue
+                    if document_key in turned_away:
+                        failed_documents.remove(turned_away.pop(document_key)[2])
+                    elif document_key in documents_seen:
+                        continue
+                    elif document_key in aged_files and document_key not in doubted:
+                        continue  # still linked, so still there
+                    elif is_old(document_key, version):
+                        if not old_files_left:
+                            continue
+                        old_files_left -= 1
+                    documents_seen.add(document_key)
+                    aged_files.pop(document_key, None)
+                    # Only its depth and address are used, to describe the file.
+                    parent = CrawledPage.from_dict(
+                        {
+                            **version.record,
+                            "canonical_url": version.record.get("parent_url") or "",
+                            "depth": max(0, int(version.record.get("depth") or 0) - 1),
+                        }
+                    )
+                    posted = str((version.record.get("meta") or {}).get("published") or "")
+                    await keep_file(version.url, document_key, parent, posted)
 
-                            log.info(
-                                "Saved document %s -> %s",
-                                document_url,
-                                outcome.content_path,
-                            )
+            # Earlier files get their share, then linked files that were turned
+            # away for it, then earlier files again with whatever is left.
+            await recheck(min(documents_saved + reserved_files, config.assets.max_documents))
+
+            while turned_away and documents_saved < config.assets.max_documents:
+                document_key = next(iter(turned_away))
+                document_url, parent, skip = turned_away.pop(document_key)
+                failed_documents.remove(skip)
+                await keep_file(document_url, document_key, parent)
+
+            await recheck(config.assets.max_documents)
 
             # Whatever the budget left no room for is recorded as skipped below.
             use_sitemap()
@@ -1463,8 +1617,23 @@ async def crawl_async(
             "Unexpected crawler error"
         )
 
+    # Some items were captured before the list that shows their date was read.
+    # Files last: an attachment takes the date of its notice.
+    for page in sorted(pages, key=lambda page: page.meta.get("source") == "document"):
+        if page.meta["dated"] and not page.meta["published"]:
+            _stamp_day(page.meta, ages, True, [page.canonical_url, page.url])
+            if not page.meta["published"] and ages.sections.is_item(page.parent_url):
+                _stamp_day(page.meta, ages, True, [page.parent_url])
+
+    for key, skip in [*aged.items(), *aged_files.items()]:
+        skip.labels = titles.get(key, [])
+        # The link itself often just says "View", so the longest.
+        skip.title = max(skip.labels, key=len, default="")
+
     # What the frontier turned away, then whatever was still queued at the end.
     skipped_pages.extend(frontier.skipped())
+    skipped_pages.extend(skip for url, skip in aged.items() if url not in written_canonical_urls)
+    failed_documents.extend(aged_files.values())
     skipped_pages.extend(
         frontier.drain(
             skips.MAX_PAGES
@@ -1559,7 +1728,9 @@ async def crawl_async(
         / "manifest.json"
     )
 
-    manifest_path.write_text(
+    # Written whole and last: a run without it did not finish, and is not used.
+    partial_manifest = manifest_path.with_name("manifest.json.part")
+    partial_manifest.write_text(
         json.dumps(
             {
                 "run_id": manifest.run_id,
@@ -1585,6 +1756,18 @@ async def crawl_async(
                 "assets_saved": (
                     manifest.assets_saved
                 ),
+                "kind": "past" if only is not None else "quick" if quick else "full",
+                "changes": {
+                    "pages": {
+                        "new": pages_new,
+                        "changed": pages_changed,
+                        "unchanged": pages_unchanged,
+                    },
+                    "files": {
+                        status: file_changes[status]
+                        for status in ("new", "changed", "unchanged")
+                    },
+                },
                 "pages_by_fetcher": pages_by_fetcher,
                 "sitemap_urls_found": sitemap_found,
                 "documents_parsed": (
@@ -1602,6 +1785,10 @@ async def crawl_async(
         ),
         encoding="utf-8",
     )
+    # Before the crawl is recorded as done, or a power cut could leave it done but empty.
+    flush(partial_manifest)
+    os.replace(partial_manifest, manifest_path)
+    flush(run_dir)
 
     log.info(
         "Crawl complete: site=%s "
@@ -1627,6 +1814,8 @@ def crawl(
     config: CrawlConfig,
     out_root: str | Path = "data",
     run_id: str | None = None,
+    quick: bool = False,
+    only: dict[str, str] | None = None,
 ) -> Path:
     """Synchronous CLI-compatible wrapper around the async crawler."""
 
@@ -1635,6 +1824,8 @@ def crawl(
             config=config,
             out_root=out_root,
             run_id=run_id,
+            quick=quick,
+            only=only,
         )
     )
 

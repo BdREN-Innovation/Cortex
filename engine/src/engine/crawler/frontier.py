@@ -292,6 +292,20 @@ class Frontier:
         """True while URLs remain in the queue."""
         return bool(self._queue)
 
+    def take(self, url: str, depth: int, parent_url: str = "") -> tuple[str, int] | None:
+        """Hand out one URL now, ahead of the queue. None if it was handed out before."""
+        canonical_url = canonicalize(url)
+
+        for queued in self._queue:
+            if queued[0] == canonical_url:
+                self._queue.remove(queued)
+                return queued
+
+        if not self.add(canonical_url, depth, parent_url):
+            return None
+
+        return self._queue.pop()
+
     def pop(self) -> tuple[str, int]:
         """Take the oldest URL from the queue."""
         return self._queue.popleft()

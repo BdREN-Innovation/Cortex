@@ -1,0 +1,27 @@
+# Begum Rokeya University, Rangpur
+# Built by BdREN. Every setting is explained in crawl.example.yaml.
+
+site: brur
+
+seeds:
+  - https://brur.ac.bd/
+
+exclude_patterns:
+  - "/(?:login|logout|signin|signup|register|cart)(?:[/?]|$)"
+  # Student records, file tracking and admission forms: a login or a form each.
+  - "^https?://(?:sims|fts|ss|convocation)\\."
+  # The same pages again.
+  - "^https?://www\\."
+
+max_depth: 5
+max_pages: 2000
+
+assets:
+  download_documents: true
+  max_documents: 300
+
+fetch:
+  user_agent: "CortexEngine/0.1 (+https://github.com/BdREN-Innovation/Cortex)"
+  delay_seconds: 1.5
+  max_bytes: 15000000
+  obey_robots: true

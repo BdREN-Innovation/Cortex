@@ -5,14 +5,17 @@ Skipped where Chromium is not installed (`uv run playwright install chromium`).
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 from playwright.sync_api import sync_playwright
 
 from engine.crawler import skips
+from engine.crawler.fetcher import Fetcher
 from engine.crawler.page_checks import visible_text
 from engine.crawler.pipeline import CrawlConfig, crawl
+from engine.crawler.versions import fingerprint
 
 from . import dynamic_site
 
@@ -39,11 +42,18 @@ def run(tmp_path_factory):
         config.fetch.render.next_page_container = "#rows"
         run_dir = crawl(config, out_root=tmp_path_factory.mktemp("data"))
 
+        async def home_twice() -> list[str]:
+            async with Fetcher(config.fetch) as fetcher:
+                return [(await fetcher.fetch(f"{origin}/")).html for _ in range(2)]
+
+        home = asyncio.run(home_twice())
+
     def rows(name):
         return [json.loads(line) for line in (run_dir / name).read_text("utf-8").splitlines()]
 
     pages = {row["canonical_url"].removeprefix(origin): row for row in rows("pages.jsonl")}
     return {
+        "home_twice": home,
         "pages": pages,
         "text": {
             path: visible_text((run_dir / row["content_path"]).read_text("utf-8"))
@@ -61,6 +71,16 @@ def run(tmp_path_factory):
 def test_content_loaded_by_scripts_is_captured(run):
     assert "founded in 1968" in run["text"]["/"]
     assert "Dr. Rahman heads CSE" in run["text"]["/faculty"]
+
+
+def test_counters_are_read_at_their_final_number(run):
+    assert "2500 students" in run["text"]["/"]
+
+
+def test_a_ticking_clock_does_not_make_a_new_version(run):
+    first, second = run["home_twice"]
+    assert visible_text(first) != visible_text(second)
+    assert fingerprint(first) == fingerprint(second)
 
 
 def test_load_more_is_pressed_until_everything_is_there(run):

@@ -1,0 +1,28 @@
+# CUET's web pages, for `engine ask`. PDFs and Word files are left out until
+# they can be read reliably (configs/extract.cuet.yaml).
+#
+# `engine watch` uses it for data/index/cuet/live, after every crawl of CUET. By hand:
+#
+#   python -m engine.crawler.cuet --stage combine
+#   engine index --documents corpus/cuet/documents.combined.jsonl --config configs/index.cuet.yaml
+
+site: cuet
+file_types: ["html"]
+
+# Keyword search: runs offline and needs no keys. To add search by meaning, set
+# this to "hybrid", put COHERE_API_KEY, QDRANT_URL and QDRANT_API_KEY in
+# engine/.env, and rebuild. The settings below are ready for that.
+retrieval_mode: "sparse"
+english_search: true                # match titles and plurals; ignore "what", "how many"
+
+backend: "qdrant"
+collection: "cuet-web-v1"           # own collection, never shared between universities
+recreate_collection: false
+embedding_provider: "cohere"
+embedding_model: "embed-multilingual-v3.0"
+dimensions: 0
+
+chunk:
+  target_tokens: 350
+  overlap_tokens: 60
+  min_tokens: 40

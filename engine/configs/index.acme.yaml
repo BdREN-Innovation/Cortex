@@ -8,7 +8,7 @@
 # The keys below are a starting shape, not a fixed schema. Add, rename or drop
 # them as your design needs — just keep this file and IndexConfig in step.
 
-site: example
+site: acme
 
 # ── Where the vectors live ───────────────────────────────────────────────
 # Names one of the stores you register in knowledge/store.py. The project
@@ -18,7 +18,7 @@ site: example
 # Credentials come from engine/.env, never from this file — configs are
 # committed.
 backend: "qdrant"                        # one of the stores you register in knowledge/store.py
-collection: "cuet-v1"
+collection: "acme-v1"               # own collection — never share one between sites
 recreate_collection: false          # true WIPES the collection before indexing
 
 # ── Embeddings ───────────────────────────────────────────────────────────
@@ -41,5 +41,4 @@ dimensions: 0
 # Re-indexing costs an API call per chunk, so change these deliberately.
 chunk:
   target_tokens: 350
-  overlap_tokens: 60
   min_tokens: 40

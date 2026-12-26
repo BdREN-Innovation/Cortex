@@ -42,6 +42,33 @@ class RawPage:
 # team can chunk; the type only says where that text came from.
 DOC_TYPES = ("page", "pdf")
 
+# What `CleanDocument.file_type` may hold: the format of the original, which is
+# finer than `doc_type`. Empty means the producer did not label it.
+FILE_TYPES = ("html", "pdf", "word", "excel", "powerpoint", "image")
+
+# What `CleanDocument.page_type` may hold: what the content is about, in words
+# shared by every university so one filter works on all of them.
+PAGE_TYPES = (
+    "about",
+    "academic",
+    "admission",
+    "alumni",
+    "center",
+    "department",
+    "download",
+    "event",
+    "faculty",
+    "home",
+    "institute",
+    "news",
+    "notice",
+    "office",
+    "organization",
+    "other",
+    "profile",
+    "research",
+)
+
 # What `Asset.kind` may hold.
 #   document — a linked file the crawl downloaded (a PDF and friends)
 #   table    — a markdown copy of a table, mirrored to disk for inspection.
@@ -156,6 +183,10 @@ class CleanDocument:
     # Binary companions to this row: {kind, path, source_url, ordinal, alt, meta}.
     # The knowledge team ignores these; they exist for provenance and for later.
     assets: list[dict] = field(default_factory=list)
+    # Labels to filter on. Empty when the producer does not set them.
+    university_id: str = ""
+    file_type: str = ""  # one of FILE_TYPES
+    page_type: str = ""  # one of PAGE_TYPES
 
     @classmethod
     def from_dict(cls, payload: dict) -> "CleanDocument":
@@ -174,6 +205,10 @@ class CleanDocument:
             problems.append("content_hash does not match text")
         if self.doc_type not in DOC_TYPES:
             problems.append(f"doc_type {self.doc_type!r} is not one of {DOC_TYPES}")
+        if self.file_type and self.file_type not in FILE_TYPES:
+            problems.append(f"file_type {self.file_type!r} is not one of {FILE_TYPES}")
+        if self.page_type and self.page_type not in PAGE_TYPES:
+            problems.append(f"page_type {self.page_type!r} is not one of {PAGE_TYPES}")
         for position, asset in enumerate(self.assets):
             if asset.get("kind") not in ASSET_KINDS:
                 problems.append(f"assets[{position}].kind {asset.get('kind')!r} is invalid")
@@ -195,6 +230,14 @@ class Chunk:
     section_path: list[str] = field(default_factory=list)
     token_estimate: int = 0
     meta: dict = field(default_factory=dict)
+    # Which university this text belongs to: the index config's `site`. Stamped
+    # by the indexer and checked by the retriever on every result.
+    university_id: str = ""
+    # Copied from the document, so a search can filter on them.
+    file_type: str = ""
+    page_type: str = ""
+    # When it was posted, as 2026-12-05. Only for notices, news and events.
+    published: str = ""
 
     @classmethod
     def from_dict(cls, payload: dict) -> "Chunk":

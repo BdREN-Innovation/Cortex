@@ -133,6 +133,40 @@ _APPEND = """(states) => {
 }"""
 
 
+# Waits for animated counters to reach their final number. What is still ticking
+# at the limit is a clock: it is marked, so that it does not count as a change of
+# content (see versions.fingerprint). A clock's hours tick too rarely to be seen
+# here, so the mark goes on the largest small block around the part that moved.
+_LET_NUMBERS_FINISH = """async (limit) => {
+  const small = (e) => e && e !== document.body && (e.textContent || '').trim().length <= 80;
+  const moved = new Map();
+  let last = performance.now();
+  const observer = new MutationObserver((changes) => {
+    for (const { target } of changes) {
+      const e = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+      if (!small(e) || !/[0-9]/.test(e.textContent || '')) continue;
+      last = performance.now();
+      moved.set(e, last);
+    }
+  });
+  observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+  const start = last;
+  // Longer than a second, or the gap between two ticks would look like the end.
+  while (performance.now() - last < 1200 && performance.now() - start < limit)
+    await new Promise((done) => setTimeout(done, 100));
+  observer.disconnect();
+  if (performance.now() - last >= 1200) return 0;
+  let marked = 0;
+  for (let [e, at] of moved) {
+    if (performance.now() - at > 1500 || !e.isConnected) continue;
+    while (small(e.parentElement)) e = e.parentElement;
+    e.setAttribute('data-cortex-volatile', '');
+    marked += 1;
+  }
+  return marked;
+}"""
+
+
 class Requests:
     """The data and script requests a page is waiting for.
 
@@ -298,5 +332,7 @@ async def interact(
 
     if states:
         await page.evaluate(_APPEND, states)
+
+    await page.evaluate(_LET_NUMBERS_FINISH, 5000)
 
     return notes

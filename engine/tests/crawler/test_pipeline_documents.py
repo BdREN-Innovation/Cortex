@@ -15,6 +15,8 @@ import json
 from pathlib import Path
 
 from engine.contracts.documents import CrawledPage, RawAsset, RawPage, make_doc_id
+import pytest
+
 from engine.crawler import pipeline, skips
 from engine.crawler.fetcher import FetchPolicy
 from engine.crawler.frontier import canonicalize
@@ -192,3 +194,33 @@ def test_pages_still_queued_at_max_pages_are_recorded(tmp_path, monkeypatch):
     assert skipped[NOTICES]["reason"] == skips.MAX_PAGES
     assert skipped[NOTICES]["parent_url"] == HOME
     assert skipped[ABOUT]["reason"] == skips.MAX_PAGES
+
+
+@pytest.mark.parametrize("max_documents", [10, 1])
+def test_a_file_whose_address_has_no_extension_is_kept(tmp_path, monkeypatch, max_documents):
+    circular = "https://site.test/file.php?id=7"
+
+    class Served(FakeFetcher):
+        async def fetch_many(self, urls):
+            found = await super().fetch_many(urls)
+            return [
+                Skip(url=url, reason=skips.NOT_HTML, status=200, detail="application/pdf; x=1")
+                if url == circular
+                else result
+                for url, result in zip(urls, found)
+            ]
+
+    fake = Served()
+    fake.pages = {HOME: _html("/file.php?id=7", "/about"), ABOUT: _html("/files/form.pdf")}
+    fake.files[circular] = RawAsset(
+        url=circular, status=200, content=PLACEHOLDER_PDF, content_type="application/pdf"
+    )
+    run_dir = _crawl(tmp_path, monkeypatch, fake, max_documents=max_documents)
+
+    rows = {row["url"]: row for row in _jsonl(run_dir / "pages.jsonl")}
+    assert rows[circular]["content_path"] == "docs/file.php/0001-file.php.pdf"
+    assert rows[circular]["parent_url"] == HOME
+    assert rows[circular]["depth"] == 1
+    assert fake.requested_files.count(circular) == 1
+    assert (FORM_PDF in rows) == (max_documents > 1)
+    assert circular not in {row["url"] for row in _jsonl(run_dir / "skipped_pages.jsonl")}

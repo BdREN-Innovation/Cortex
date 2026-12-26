@@ -59,6 +59,10 @@ rag:
   # report the curve — that single chart is genuinely useful to Team B.
   min_score: 0.0
 
+  # Notices, news and events older than this are searched only when nothing newer
+  # gives an answer. 0 searches everything at once.
+  recent_days: 31
+
   max_context_chars: 8000           # prompt budget; chunks beyond it are dropped
                                     # AND excluded from citations
   temperature: 0.0                  # keep at 0 — a non-deterministic evaluation
