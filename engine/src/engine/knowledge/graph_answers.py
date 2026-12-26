@@ -16,7 +16,7 @@ import re
 import sqlite3
 import time
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import date
 from pathlib import Path
 
@@ -117,6 +117,10 @@ def _same_word(asked: str, word: str) -> bool:
     )
 
 
+def _as_of(read: date) -> str:
+    return f"As of {read.day} {read:%B %Y}, when the website was read."
+
+
 class _Writer:
     """Collects sentences and numbers the sources they rest on."""
 
@@ -129,13 +133,18 @@ class _Writer:
         number, _ = self.sources.setdefault(source, (len(self.sources) + 1, self.names[subject]))
         return f"[{number}]"
 
-    def answer(self, question: str, started: float) -> Answer:
+    def answer(
+        self,
+        question: str,
+        started: float,
+        when: Callable[[date], str] = _as_of,
+    ) -> Answer:
         dates = sorted({source.fetched_at[:10] for source in self.sources})
         read = date.fromisoformat(dates[0])
         text = "\n".join(self.lines)
         return Answer(
             question=question,
-            text=f"{text}\n\nAs of {read.day} {read:%B %Y}, when the website was read.",
+            text=f"{text}\n\n{when(read)}",
             citations=[
                 Citation(
                     doc_id=make_doc_id(source.url),
@@ -264,7 +273,8 @@ class GraphAnswers:
                 hits = [
                     id
                     for id in ids
-                    if same(words[0], self.unit_words[id][0])
+                    if self.unit_words[id]
+                    and same(words[0], self.unit_words[id][0])
                     and all(any(same(w, part) for part in self.unit_words[id]) for w in words)
                 ]
                 if len(hits) == 1:

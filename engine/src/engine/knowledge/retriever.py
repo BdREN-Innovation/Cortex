@@ -16,21 +16,16 @@ from engine.contracts.retrieval import RetrievedChunk
 from engine.knowledge.embedding import Embedder, build_embedder
 from engine.knowledge.store import SPARSE_ONLY, NumpyStore, QdrantStore, load_index_meta
 from engine.knowledge.period import current as current_period
-from engine.knowledge.words import QUESTION_WORDS, stem
+from engine.knowledge.words import asked_terms, stem, words
 
 
 log = logging.getLogger(__name__)
 
-_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _VALID_MODES = {"dense", "sparse", "hybrid"}
 
 
 def _clean_question(question: str) -> str:
     return re.sub(r"\s+", " ", question or "").strip()
-
-
-def _tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall((text or "").lower())
 
 
 def _only_university(
@@ -96,7 +91,10 @@ def _to_retrieved(chunk: Chunk, score: float) -> RetrievedChunk:
 
 
 class DenseRetriever:
-    """Cohere query embedding + existing vector-store search."""
+    """Query embedding + existing vector-store search."""
+
+    # Its scores mean the same whatever the wording or the language.
+    one_scale = True
 
     def __init__(
         self,
@@ -237,9 +235,13 @@ class SparseRetriever:
             for term, postings in self._postings.items()
         }
 
+    @property
+    def doc_ids(self) -> set[str]:
+        return {chunk.doc_id for chunk in self._chunks}
+
     def _terms(self, text: str) -> list[str]:
-        words = _tokenize(text)
-        return [stem(word) for word in words] if self.english_search else words
+        found = words(text)
+        return [stem(word) for word in found] if self.english_search else found
 
     def retrieve(
         self,
@@ -257,14 +259,10 @@ class SparseRetriever:
 
         # Score each unique query term once.
         query_terms = dict.fromkeys(
-            self._terms(question)
+            asked_terms(question, self.university_id)
+            if self.english_search
+            else self._terms(question)
         )
-        if self.english_search:
-            query_terms = [
-                term
-                for term in query_terms
-                if term not in QUESTION_WORDS and term != self.university_id
-            ]
 
         for term in query_terms:
 
@@ -461,6 +459,39 @@ class HybridRetriever:
             int(rrf_k),
         )
 
+    @property
+    def doc_ids(self) -> set[str]:
+        return self.sparse.doc_ids
+
+    @property
+    def index_id(self) -> str:
+        return self.dense.index_id
+
+    def candidates(
+        self,
+        question: str,
+        top_k: int = 5,
+    ) -> tuple[list[RetrievedChunk], list[RetrievedChunk]]:
+        """What the question's words find, and what its meaning finds.
+
+        Apart, so that a question worded in two languages can have each kind of
+        result merged with its like before the two kinds are fused.
+        """
+        depth = max(top_k, self.candidate_k)
+        return (
+            self.sparse.retrieve(question, top_k=depth),
+            self.dense.retrieve(question, top_k=depth),
+        )
+
+    def fuse(
+        self,
+        by_words: list[RetrievedChunk],
+        by_meaning: list[RetrievedChunk],
+        top_k: int,
+    ) -> list[RetrievedChunk]:
+        depth = max(top_k, self.candidate_k)
+        return reciprocal_rank_fusion([by_words[:depth], by_meaning[:depth]], k=self.rrf_k)[:top_k]
+
     def retrieve(
         self,
         question: str,
@@ -473,30 +504,7 @@ class HybridRetriever:
         if not question or top_k == 0:
             return []
 
-        candidate_k = max(
-            top_k,
-            self.candidate_k,
-        )
-
-        dense_hits = self.dense.retrieve(
-            question,
-            top_k=candidate_k,
-        )
-
-        sparse_hits = self.sparse.retrieve(
-            question,
-            top_k=candidate_k,
-        )
-
-        fused = reciprocal_rank_fusion(
-            [
-                dense_hits,
-                sparse_hits,
-            ],
-            k=self.rrf_k,
-        )
-
-        return fused[:top_k]
+        return self.fuse(*self.candidates(question, top_k), top_k)
 
 
 # ============================================================
@@ -709,10 +717,7 @@ def load_retriever(
         dense=dense,
         sparse=sparse,
         candidate_k=int(
-            config.get(
-                "hybrid_candidate_k",
-                20,
-            )
+            config.get("hybrid_candidate_k") or 20
         ),
         rrf_k=int(
             config.get(

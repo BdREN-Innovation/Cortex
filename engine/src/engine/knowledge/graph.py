@@ -8,7 +8,7 @@ this graph can always be cited, and a parser cannot add a fact of its own.
 from __future__ import annotations
 
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import astuple, dataclass, field
 from pathlib import Path
@@ -86,7 +86,11 @@ class Graph:
 
     def check(self, documents: Iterable[CleanDocument]) -> list[str]:
         """Everything wrong with the graph; an empty list means it can be saved."""
-        pages = {doc.canonical_url: doc for doc in documents}
+        # A long list is split over several documents that share one address.
+        pages = defaultdict(list)
+        for doc in documents:
+            if doc.university_id == self.university_id:
+                pages[doc.canonical_url].append(doc.text)
         sources = [
             *((id, source) for id, (_, _, source) in self.entities.items()),
             *((" ".join(key), source) for key, (_, source) in self.attributes.items()),
@@ -94,10 +98,11 @@ class Graph:
         ]
         problems = []
         for fact, source in sources:
-            page = pages.get(source.url)
-            if page is None or page.university_id != self.university_id:
+            if source.url not in pages:
                 problems.append(f"{fact}: {source.url} is not a page of {self.university_id}")
-            elif not source.quote.strip() or source.quote not in page.text:
+            elif not source.quote.strip() or not any(
+                source.quote in text for text in pages[source.url]
+            ):
                 problems.append(f"{fact}: quote is not on {source.url}")
         ends = {id for id, _ in self.attributes}
         ends |= {end for subject, _, object in self.relationships for end in (subject, object)}

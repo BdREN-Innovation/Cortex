@@ -1,0 +1,28 @@
+# CUET's web pages, PDFs and Word files, searched by word and by meaning together.
+# For our own server: it runs the BGE-M3 model there (about 3.5 GB of memory, no GPU),
+# so no text goes to an outside service. index.cuet.yaml is web pages by word only.
+#
+#   uv sync --extra bge
+#   scripts/get_bge_m3.sh ~/models/bge-m3        # once, 2.3 GB; then BGE_M3_DIR in engine/.env
+#   # read the files first: the two commands in configs/extract.cuet.yaml, then
+#   python -m engine.crawler.cuet --stage combine
+#   engine index --documents corpus/cuet/documents.combined.jsonl --config configs/index.cuet.hybrid.yaml
+#
+# The first build takes about two hours for CUET's 8,500 passages. Later ones
+# embed only new text, kept in data/index/cuet/vectors.db.
+
+site: cuet
+file_types: ["html", "pdf", "word"]
+
+retrieval_mode: "hybrid"
+english_search: true                # match titles and plurals; ignore "what", "how many"
+embed_titles: true
+hybrid_candidate_k: 50              # results of each kind that are fused
+
+backend: "numpy"                    # in the index directory; plenty for one university
+embedding_provider: "bge-m3"
+embedding_model: "BAAI/bge-m3"
+
+chunk:
+  target_tokens: 350
+  min_tokens: 40

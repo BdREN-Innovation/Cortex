@@ -72,7 +72,7 @@ log = logging.getLogger(__name__)
 # Raise this when files are read in a new way: every page is then read again.
 READER = "3"
 # Raise this when text is cut in a new way: every document is then cut again.
-CHUNKER = "2"
+CHUNKER = "3"
 # A file that OCR could not read whole is tried again after this long.
 RETRY = timedelta(hours=6)
 
@@ -718,16 +718,22 @@ def _drop_repeats(docs: dict[str, CleanDocument]) -> dict[str, CleanDocument]:
 
 
 # ── vectors ────────────────────────────────────────────────────────────────
-def _embed(chunks: list[Chunk], embedder, embedder_id: str, cache: _Cache) -> tuple:
+def _to_embed(chunk: Chunk, titles: bool) -> str:
+    return f"{chunk.title}\n{chunk.text}" if titles else chunk.text
+
+
+def _embed(
+    chunks: list[Chunk], embedder, embedder_id: str, titles: bool, cache: _Cache
+) -> tuple[np.ndarray, int]:
     """One vector per chunk, asking the provider only for text it has not seen."""
 
-    keys = [_hash("vector", embedder_id, chunk.text) for chunk in chunks]
+    texts = [_to_embed(chunk, titles) for chunk in chunks]
+    keys = [_hash("vector", embedder_id, text) for text in texts]
     found = {key: cache.vector(key) for key in keys}
-    todo = {
-        key: chunk.text for key, chunk in zip(keys, chunks) if found[key] is None
-    }
+    todo = {key: text for key, text in zip(keys, texts) if found[key] is None}
 
-    waiting = list(todo)
+    # Short ones first: texts of like length embed faster together.
+    waiting = sorted(todo, key=lambda key: len(todo[key]))
     for start in range(0, len(waiting), EMBED_AT_ONCE):
         batch = waiting[start : start + EMBED_AT_ONCE]
         rows = np.asarray(embedder.embed([todo[key] for key in batch]), dtype=np.float32)
@@ -933,12 +939,15 @@ def _update(
 
     if same and not rebuild:
         update.generation = current.name
-        _keep_vectors(chunks, embedder_id, sparse_only, cache)
+        if not sparse_only:
+            _keep_vectors(chunks, embedder_id, config.embed_titles, cache)
         _drop_collections(record, ours, collection)
         return update
 
     if not sparse_only:
-        vectors, update.embedded = _embed(chunks, embedder, embedder_id, cache)
+        vectors, update.embedded = _embed(
+            chunks, embedder, embedder_id, config.embed_titles, cache
+        )
 
     # Write the whole generation, then switch to it.
     now = datetime.now(timezone.utc)
@@ -973,7 +982,13 @@ def _update(
 
     stale: set[str] = set()
     if store is not None:
-        everything = rebuild or unfinished.exists() or old_meta.get("collection") != collection
+        everything = (
+            rebuild
+            or unfinished.exists()
+            or old_meta.get("collection") != collection
+            # The same passages, with other vectors.
+            or bool(old_meta.get("config", {}).get("embed_titles")) != config.embed_titles
+        )
         unfinished.touch()
         ours.add(collection)
         _save_json(record, {"collections": sorted(ours)})
@@ -1141,8 +1156,7 @@ def _drop_collections(record: Path, ours: set[str], current: str) -> None:
         _save_json(record, {"collections": sorted(ours)})
 
 
-def _keep_vectors(chunks: list[Chunk], embedder_id: str, sparse_only: bool, cache: _Cache) -> None:
+def _keep_vectors(chunks: list[Chunk], embedder_id: str, titles: bool, cache: _Cache) -> None:
     """Mark the vectors in use, so that they are not cleared out as unused."""
-    if not sparse_only:
-        for chunk in chunks:
-            cache.vector(_hash("vector", embedder_id, chunk.text))
+    for chunk in chunks:
+        cache.vector(_hash("vector", embedder_id, _to_embed(chunk, titles)))

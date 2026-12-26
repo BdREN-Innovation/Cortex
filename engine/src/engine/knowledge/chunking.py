@@ -16,8 +16,8 @@ part starts with the column names. A row too long for one chunk is written as
 
 It works on Docling's own kind of document. `CleanDocument.text` is turned into
 one here, so web pages, scans read by OCR and Office files are all cut the same
-way. Column names are expected in the first row of a table: `tables.py` sees to
-that when the file is read.
+way. Column names are expected in the first row of a table; `_with_names` sees to
+that where a file has a title there, or a list that goes on from the page before.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import zip_longest
 from typing import Any
 
 from docling_core.transforms.chunker.hierarchical_chunker import (
@@ -177,6 +178,46 @@ def _cells(row: str) -> list[str]:
     return [cell.strip() for cell in re.split(r"(?<!\\)\|", row.strip()[1:-1])]
 
 
+def _number(cell: str) -> int | None:
+    """The serial number that is all a cell holds, in digits of any script."""
+    found = re.fullmatch(r"(\d+)[.)।]?", cell)
+    return int(found[1]) if found else None
+
+
+def _with_names(
+    table: str, before: tuple[list[str], int] | None, is_cut: bool
+) -> tuple[str, str, tuple[list[str], int] | None]:
+    """(title, table, its names and last number) with names in the first row.
+
+    A PDF's list is one table for each page, often with names on the first only.
+    Read as names, the first row of page two would be repeated on each part of it.
+    """
+    first, rule, *rows = table.split("\n")
+    title, names = "", _cells(first)
+    number, below = _number(names[0]), _cells(rows[0]) if rows else []
+    if number is not None:
+        held = None
+        if before and len(before[0]) == len(names) and number == before[1] + 1:
+            held = before[0]
+        elif below and _number(below[0]) == number + 1:
+            held = [""] * len(names)
+        if held is not None:
+            rows.insert(0, first)
+            names = held
+    elif is_cut and len(names) > 2 and len(set(filter(None, names))) == 1 and len(rows) > 2:
+        looks_like_names = (
+            2 * sum(map(bool, below)) > len(below)
+            and _number(below[0]) is None
+            and max(map(estimate_tokens, below)) <= MAX_NAME_TOKENS // 3
+        )
+        if looks_like_names:
+            title, names = next(filter(None, names)), below
+            rows.pop(0)
+    last = _number(_cells(rows[-1])[0]) if rows else None
+    table = "\n".join((f"| {' | '.join(names)} |", rule, *rows))
+    return title, table, None if last is None else (names, last)
+
+
 def _is_too_wide(table: str, count: Callable[[str], int], limit: int) -> bool:
     names, rule, *rows = table.split("\n")
     fixed = count(f"{names}\n{rule}\n")
@@ -235,7 +276,9 @@ def _records(table: str, count: Callable[[str], int], limit: int) -> Iterator[st
         names = [""] * len(names)
     for row in rows:
         label = record = ""
-        for name, cell in zip(names, _cells(row)):
+        says_what = False
+        # Web pages have rows with more cells than there are names.
+        for name, cell in zip_longest(names, _cells(row), fillvalue=""):
             if not cell:
                 continue
             start = f"{name}: " if name else ""
@@ -247,6 +290,12 @@ def _records(table: str, count: Callable[[str], int], limit: int) -> Iterator[st
                     short = next(_parts(pair, count, limit // 4))
                     label = short if short == " ".join(pair.split()) else f"{short}…"
                     record = pair
+                    says_what = _number(cell) is None
+                elif not says_what:  # a serial number alone does not
+                    short = next(_parts(pair, count, limit // 4))
+                    label += f"; {short}" if short == " ".join(pair.split()) else f"; {short}…"
+                    record += f"; {pair}"
+                    says_what = True
                 elif record != label and count(f"{record}; {pair}") > limit:
                     yield record
                     record = f"{label}; {pair}"
@@ -291,12 +340,17 @@ def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
     tables: dict[str, str] = {}
     headings: list[int] = []
     above: dict[int, int] = {}  # tokens of the headings in force, by level
+    list_before: tuple[list[str], int] | None = None
 
     def add_text(words: str, offset: int) -> None:
         if words:
             offsets[doc.add_text(label=DocItemLabel.TEXT, text=words).self_ref] = offset
 
     for kind, offset, block in _blocks(text):
+        if kind == "table":
+            is_cut = count(block) > config.target_tokens
+            title, block, list_before = _with_names(block, list_before, is_cut)
+            add_text(title, offset)
         if kind == "table" and _is_layout(block):
             names, _, *rows = block.split("\n")
             cells = [cell for row in (names, *rows) for cell in _cells(row) if cell]

@@ -21,7 +21,12 @@ from engine.knowledge.documents import ExtractConfig
 from engine.knowledge.period import Period
 from engine.knowledge.rag import REFUSAL_TEXT, RagConfig
 from engine.knowledge.recent_first import Listed, answer_recent_first
-from engine.knowledge.retriever import SparseRetriever, load_retriever
+from engine.knowledge.retriever import (
+    DenseRetriever,
+    HybridRetriever,
+    SparseRetriever,
+    load_retriever,
+)
 from engine.knowledge.store import NumpyStore, QdrantStore
 from engine.knowledge.updater import live_dir, update_index
 
@@ -115,6 +120,59 @@ def test_an_index_without_dates_costs_one_call(model):
     assert len(model) == 1
 
 
+class Meaning:
+    """An embedder: a text about halls points one way, any other text another."""
+
+    name, dimensions = "fake", 2
+
+    def embed(self, texts):
+        return np.array([[1.0, 0.0] if "hall" in t.lower() else [0.0, 1.0] for t in texts])
+
+
+def hybrid(*chunks):
+    store = NumpyStore()
+    store.add(list(chunks), Meaning().embed([c.text for c in chunks]))
+    return HybridRetriever(
+        DenseRetriever(store, Meaning(), university_id="site"), retriever(*chunks)
+    )
+
+
+def test_a_store_searched_before_still_keeps_to_the_period():
+    store = NumpyStore()
+    store.add([OLD, NEW, FEES], Meaning().embed([OLD.text, NEW.text, FEES.text]))
+    hall = np.array([1.0, 0.0])
+    recent, past = Period(date(2026, 11, 24)), Period(date(2026, 11, 24), past=True)
+    assert [c.chunk_id for c, _ in store.search(hall, 1)] == ["old"]
+    assert {c.chunk_id for c, _ in store.search(hall, 5, recent)} == {"new", "fees"}
+    assert [(c.chunk_id, s) for c, s in store.search(hall, 5, past)] == [("old", 1.0)]
+    assert [c.chunk_id for c, _ in store.search(np.array([0.0, 1.0]), 1, past)] == ["old"]
+
+
+def test_a_hybrid_index_is_asked_for_the_recent_first(model):
+    config = RagConfig(provider="openai-compatible", model="m")
+    midterm = chunk("midterm", "The midterm exam is in March.", "2026-02-01")
+    result = answer_recent_first("When is the exam?", hybrid(NEW, midterm), config, today=TODAY)
+    assert result.from_past and len(model) == 2 and "midterm" not in model[0]
+
+
+def test_without_a_model_a_hybrid_index_searches_everything():
+    # What is found by meaning always counts, so the past would never get its turn.
+    config = RagConfig(provider="extractive", min_coverage=0.5)
+    index = hybrid(FEES, NEW, OLD)
+    result = answer_recent_first("Who booked the hall?", index, config, today=TODAY)
+    assert result.citations[0].doc_id == "old" and result.from_past
+
+
+@pytest.mark.parametrize("translation", ["exam কবে", ""])  # "": the model could not do it
+def test_a_question_asked_twice_is_translated_once(model, monkeypatch, translation):
+    asked = []
+    monkeypatch.setattr(rag, "_in_other_language", lambda q, m: asked.append(q) or translation)
+    config = RagConfig(provider="openai-compatible", model="m", translate=True)
+    midterm = chunk("midterm", "The midterm exam is in March.", "2026-02-01")
+    assert ask("When is the exam?", NEW, midterm, config=config).from_past
+    assert len(model) == 2 and asked == ["When is the exam?"]
+
+
 # ── items known by title only ──────────────────────────────────────────────
 def listing(id, title, published="2025-01-01", tried=False):
     meta = {"url": f"{HOST}/{id}", "parent_url": HOST, "tried": tried}
@@ -128,6 +186,14 @@ def test_a_refusal_names_older_items_and_the_newest_first():
     items.append(listing("c", "Bus schedule"))
     result = ask("convocation notice", FEES, listed=Listed(items, "site"))
     assert result.refused and [c.doc_id for c in result.related] == ["b", "a"]
+
+
+def test_an_older_item_is_found_by_its_title_in_the_other_language(model, monkeypatch):
+    monkeypatch.setattr(rag, "_in_other_language", lambda q, m: "bus schedule notice")
+    config = RagConfig(provider="openai-compatible", model="m", translate=True)
+    listed = Listed([listing("a", "Bus Schedule Notice"), listing("b", "Hall fee")], "site")
+    result = ask(" বাসের সময়সূচি বিজ্ঞপ্তি ", FEES, config=config, listed=listed)
+    assert result.refused and [c.doc_id for c in result.related] == ["a"]
 
 
 def test_only_a_title_about_most_of_the_question_is_fetched():

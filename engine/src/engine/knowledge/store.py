@@ -172,10 +172,12 @@ class NumpyStore:
         self._chunks: dict[str, Chunk] = {}
         self._vectors: dict[str, np.ndarray] = {}
         self._dim: int | None = None
+        self._matrix: np.ndarray | None = None  # all vectors, made at the first search
 
     def add(self, chunks: list[Chunk], vectors: np.ndarray) -> None:
         _validate_add(chunks, vectors, self._dim)
         self._dim = vectors.shape[1]
+        self._matrix = None
         for chunk, vector in zip(chunks, vectors):
             if chunk.chunk_id not in self._chunks:
                 self._ids.append(chunk.chunk_id)
@@ -185,21 +187,23 @@ class NumpyStore:
     def search(
         self, query: np.ndarray, top_k: int, period: Period | None = None
     ) -> list[tuple[Chunk, float]]:
-        ids = [
-            cid for cid in self._ids
-            if period is None or period.holds(self._chunks[cid].published)
-        ]
-        if not ids:
+        if not self._ids:
             return []
         query = np.asarray(query, dtype=np.float32).reshape(-1)
         norm = np.linalg.norm(query)
         if norm > 0:
             query = query / norm  # defensive: the caller should already normalise
-        matrix = np.stack([self._vectors[cid] for cid in ids])
-        scores = matrix @ query
-        top_k = max(0, min(top_k, len(ids)))
-        order = np.argsort(-scores)[:top_k]
-        return [(self._chunks[ids[i]], float(scores[i])) for i in order]
+        if self._matrix is None:
+            self._matrix = np.stack([self._vectors[cid] for cid in self._ids])
+        scores = self._matrix @ query
+        found = []
+        for row in np.argsort(-scores):
+            if len(found) >= top_k:
+                break
+            chunk = self._chunks[self._ids[row]]
+            if period is None or period.holds(chunk.published):
+                found.append((chunk, float(scores[row])))
+        return found
 
     def save(self, path: str | Path) -> None:
         path = Path(path)

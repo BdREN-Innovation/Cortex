@@ -111,6 +111,7 @@ Without `tesseract-ocr-ben`, Bangla scans are left out.
 |---|---|
 | CUET's index (keyword search over web pages) | nothing |
 | The indexes of BRUR, CMU and RMSTU (keyword search, web pages and files) | nothing |
+| CUET's index by word and by meaning, with its files (`configs/index.cuet.hybrid.yaml`) | `BGE_M3_DIR`; that file says how to set it up |
 | BdREN's index | `COHERE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY` |
 | Answers about CUET (`configs/eval.cuet.yaml`) | `LLM_URL`, and `LLM_API_KEY` if that server wants one |
 | Answers about BdREN (`configs/eval.bdren.yaml`) | the keys of its index, and `GEMINI_API_KEY` |
@@ -161,6 +162,9 @@ uv sync --frozen
 uv run playwright install --with-deps chromium
 sudo systemctl restart cortex
 ```
+
+If a site uses `index.cuet.hybrid.yaml`, write `uv sync --frozen --extra bge` both here and
+at the start: without `--extra bge`, `uv sync` removes what runs its model.
 
 `engine status` exits with 1 when a job failed, is late, or needs a person, so any
 monitoring that can run a command can raise the alarm. The output of each site's
@@ -549,7 +553,8 @@ cd engine && cp .env.example .env      # then fill in
 The project fixes two things and leaves the rest open:
 
 - **Embeddings come from a hosted API.** Nothing runs a model locally — the
-  machines are 8 GB with no GPU. Which provider and which model are open.
+  machines are 8 GB with no GPU. Which provider and which model are open. The one
+  exception is BGE-M3 on our own server (`configs/index.cuet.hybrid.yaml`).
 - **Qdrant Cloud is the vector store target.** How you get there, and whether
   you build something simpler to develop against first, is open.
 
