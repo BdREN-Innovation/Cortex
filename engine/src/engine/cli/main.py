@@ -259,14 +259,29 @@ def cmd_ask(args: argparse.Namespace) -> int:
         fetch=_past_fetcher(args, retriever.university_id, boosted) if listed else None,
     )
 
+    if args.pictures and args.index:
+        from engine.knowledge.pictures import add_pictures
+
+        add_pictures(result, args.index, args.data_root)
+
     print(f"\n{result.text}\n")
     if result.citations:
         print("Sources:")
         for position, citation in enumerate(result.citations, start=1):
-            where = " > ".join(citation.section_path) if citation.section_path else citation.title
+            # Most files have the page that lists them in place of sections.
+            sections = [part for part in citation.section_path if part != citation.listed_on]
+            where = " > ".join(sections) or citation.title
             print(f"  [{position}] {where or citation.canonical_url}")
             posted = f"  (posted {citation.published})" if citation.published else ""
-            print(f"      {citation.canonical_url}{posted}")
+            first, last = citation.page_start, citation.page_end
+            pages = f"  (page {first})" if first else ""
+            if last > first > 0:
+                pages = f"  (pages {first}-{last})"
+            print(f"      {citation.link}{pages}{posted}")
+            if citation.listed_on:
+                print(f"      listed on: {citation.listed_on}")
+            for picture in citation.pictures:
+                print(f"      picture: {picture}")
     if result.from_past:
         print("\nThis comes from an older item, not from the latest ones.")
     if result.related:
@@ -414,6 +429,11 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question")
     ask.add_argument("--index", help="path to an index directory")
     ask.add_argument("--graph", help="a graph.sqlite, for people, departments and file labels")
+    ask.add_argument(
+        "--pictures",
+        action="store_true",
+        help="save a picture of each PDF page the answer comes from, in <data root>/pictures",
+    )
     ask.add_argument("--sites", default="configs/sites.yaml", help="the site list")
     ask.add_argument(
         "--no-fetch", action="store_true", help="do not download older items a question needs"

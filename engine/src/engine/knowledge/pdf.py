@@ -1,21 +1,36 @@
 import re
 from engine.knowledge.extraction import rows_to_markdown
 
-def extract_pymupdf(path: str) -> tuple[str, list]:
+# Each reader returns the text of every page, in order and "" for an empty one, and
+# the tables. The page a citation names is counted from that list.
+
+
+def extract_pymupdf(path: str) -> tuple[list[str], list]:
     import fitz
-    doc = fitz.open(path)
-    text = "\n".join(page.get_text() for page in doc)
-    return text, []
+    with fitz.open(path) as doc:
+        return [page.get_text() for page in doc], []
 
 
-def extract_pdfplumber(path: str) -> tuple[str, list]:
+def join_pages(pages: list[str]) -> tuple[str, list[list[int]]]:
+    """The whole text, and `[offset, page]` for each page that has any, from 1."""
+    text = "\n".join(pages)
+    before = len(text) - len(text.lstrip())
+    offsets, start = [], 0
+    for number, page in enumerate(pages, start=1):
+        if page.strip():
+            offsets.append([max(0, start - before), number])
+        start += len(page) + 1
+    return text.strip(), offsets
+
+
+def extract_pdfplumber(path: str) -> tuple[list[str], list]:
     import pdfplumber
     text_parts, tables = [], []
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
             text_parts.append(page.extract_text() or "")
             tables.extend(t for t in page.extract_tables() if t)
-    return "\n".join(text_parts), tables
+    return text_parts, tables
 
 def _is_real_table(table: list[list]) -> bool:
     """False-positive filter for pdfplumber's extract_tables(). Validated
@@ -60,7 +75,7 @@ def has_real_tables(path: str) -> bool:
     return False
 
 
-def extract_pdfplumber_positioned(path: str) -> tuple[str, list]:
+def extract_pdfplumber_positioned(path: str) -> tuple[list[str], list]:
     """Text + tables extraction that keeps tables anchored in reading order,
     so a table's markdown sits inline in `text` exactly where it visually
     appears on the page.
@@ -139,7 +154,7 @@ def extract_pdfplumber_positioned(path: str) -> tuple[str, list]:
                     page_parts.append(content)
             text_parts.append("\n".join(page_parts))
 
-    return "\n".join(text_parts), all_tables
+    return text_parts, all_tables
 
 
 # Characters expected in valid text: Bangla Unicode block, Latin letters,
@@ -325,7 +340,9 @@ def ocr_problem(lang: str = OCR_LANGUAGES) -> str:
     return ""
 
 
-def extract_ocr(path: str, lang: str = OCR_LANGUAGES, dpi: int = 300) -> tuple[str, list]:
+def extract_ocr(
+    path: str, lang: str = OCR_LANGUAGES, dpi: int = 300
+) -> tuple[list[str], list]:
     """Renders each page to an image via fitz (already a pdf.py dependency)
     and runs Tesseract. No text-layer trust involved, so font encoding
     tricks are irrelevant here. Tables aren't recovered — OCR gives you
@@ -347,4 +364,4 @@ def extract_ocr(path: str, lang: str = OCR_LANGUAGES, dpi: int = 300) -> tuple[s
         img = Image.open(io.BytesIO(pix.tobytes("png")))
         text_parts.append(pytesseract.image_to_string(img, lang=lang))
 
-    return "\n".join(text_parts), []
+    return text_parts, []

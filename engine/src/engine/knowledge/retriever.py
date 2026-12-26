@@ -7,6 +7,7 @@ import math
 import os
 import re
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from engine.contracts.documents import Chunk
@@ -71,7 +72,16 @@ def _require_university(university_id: str) -> str:
     return university_id
 
 
+def _listed_on(chunk: Chunk) -> str:
+    """CUET's files say which pages link to them, others have the page as their section."""
+    if chunk.file_type in ("", "html"):
+        return ""
+    pages = [*(chunk.meta.get("linked_from") or []), *chunk.section_path[:1]]
+    return next((page for page in pages if page.startswith(("http://", "https://"))), "")
+
+
 def _to_retrieved(chunk: Chunk, score: float) -> RetrievedChunk:
+    on_pages = chunk.file_type == "pdf"  # Docling counts sheets and slides too
     return RetrievedChunk(
         chunk_id=chunk.chunk_id,
         doc_id=chunk.doc_id,
@@ -82,6 +92,9 @@ def _to_retrieved(chunk: Chunk, score: float) -> RetrievedChunk:
         section_path=list(chunk.section_path),
         university_id=chunk.university_id,
         published=chunk.published,
+        page_start=chunk.meta.get("page_start", 0) if on_pages else 0,
+        page_end=chunk.meta.get("page_end", 0) if on_pages else 0,
+        listed_on=_listed_on(chunk),
     )
 
 
@@ -408,25 +421,7 @@ def reciprocal_rank_fusion(
     )
 
     return [
-        RetrievedChunk(
-            chunk_id=chunks_by_id[chunk_id].chunk_id,
-            doc_id=chunks_by_id[chunk_id].doc_id,
-            text=chunks_by_id[chunk_id].text,
-            score=float(
-                fused_scores[chunk_id]
-            ),
-            canonical_url=(
-                chunks_by_id[chunk_id].canonical_url
-            ),
-            title=chunks_by_id[chunk_id].title,
-            section_path=list(
-                chunks_by_id[chunk_id].section_path
-            ),
-            university_id=(
-                chunks_by_id[chunk_id].university_id
-            ),
-            published=chunks_by_id[chunk_id].published,
-        )
+        replace(chunks_by_id[chunk_id], score=float(fused_scores[chunk_id]))
         for chunk_id in ordered_ids
     ]
 

@@ -16,6 +16,20 @@ class Citation:
     quote: str = ""
     # When it was posted, as 2026-12-05. Empty for what has no date.
     published: str = ""
+    # The pages of a PDF it is on, from 1. 0 for anything else.
+    page_start: int = 0
+    page_end: int = 0
+    # The page of the website that links to it, if it is a file.
+    listed_on: str = ""
+    # Saved pictures of those pages, as paths. Only when they were asked for.
+    pictures: list[str] = field(default_factory=list)
+
+    @property
+    def link(self) -> str:
+        """The address, opening a PDF at the page. Browsers understand `#page=4`."""
+        if self.page_start and "#" not in self.canonical_url:
+            return f"{self.canonical_url}#page={self.page_start}"
+        return self.canonical_url
 
 
 @dataclass
