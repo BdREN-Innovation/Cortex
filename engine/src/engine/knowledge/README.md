@@ -1,8 +1,8 @@
 # Team B — Knowledge
 
-**You build this.** Every file in this folder is a stub that raises
-`NotImplementedError`. The signature and docstring of each function are
-the specification; the code is yours to write.
+> **This is built and working.** The guide below was written as the brief for building
+> it, so where it calls functions stubs, or asks you to write them, that is done. For
+> what the project does today, see the [main README](../../../../README.md).
 
 ```bash
 uv run python scripts/progress.py --detail   # what is left in your files
