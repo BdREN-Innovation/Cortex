@@ -130,7 +130,7 @@ hold the only copy of an old version.
 
 ### Keeping sites up to date
 
-`configs/sites.yaml` lists the sites, the pages on each that change often, and how
+`configs/sites.yaml` (in Docker `configs/sites.api.yaml`) lists the sites, the pages on each that change often, and how
 often to check. A **quick** crawl visits only those pages and any link on them that
 no earlier crawl has seen; a **full** crawl visits everything.
 
@@ -140,8 +140,8 @@ uv run engine status             # last success, next run, failures (exit code 1
 uv run engine refresh cuet       # update one site now
 ```
 
-* The worker must stay running, on a machine that stays on: see "Run it on a
-  server" in the main README. After a restart it carries on from `data/schedule/jobs.db`. The first full crawl of a
+* The worker must stay running, on a machine that stays on: see "Deploy"
+  in the main README. After a restart it carries on from `data/schedule/jobs.db`. The first full crawl of a
   site has to finish before its quick checks start.
 * A failed crawl is tried again after 15 minutes, then 30, 60 and so on. Nothing
   already saved is touched. Each crawl's output is in `data/schedule/<site>-<kind>.log`.

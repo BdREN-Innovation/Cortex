@@ -6,7 +6,7 @@ requires-python = ">=3.12,<3.13"
 
 # Only what the scaffold itself needs: PyYAML to read configs, numpy for the
 # vector type hints. Everything else is yours to choose — add it with
-# `uv add <package>` when you decide you need it. See the README.
+# `uv add <package>` when you decide you need it. See ../DEVELOPMENT.md.
 dependencies = [
     "PyYAML>=6.0",
     "beautifulsoup4>=4.15.0",

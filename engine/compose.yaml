@@ -1,0 +1,47 @@
+# The whole service. From this folder, after filling in .env:
+#
+#   docker compose up -d --build
+#   docker compose exec worker engine status
+#
+# See "Deploy" in ../README.md.
+
+name: cortex
+
+services:
+  worker:
+    build: .
+    image: cortex-engine
+    restart: unless-stopped
+    init: true                      # clears up after the crawler's browser
+    env_file: .env
+    environment:
+      # The one below, unless .env names another, such as Qdrant Cloud.
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+    volumes:
+      - data:/app/engine/data       # every crawl, version and index
+      - ./configs:/app/engine/configs:ro   # edits need no rebuild
+    depends_on: [qdrant]
+    stop_grace_period: 90s
+    healthcheck:                    # unhealthy: a job failed, is late or needs a person
+      test: ["CMD", "engine", "status"]
+      interval: 10m
+      timeout: 60s
+      start_period: 1m
+    logging: &logging
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+  # Holds BdREN's vectors. No port is published, so only the worker can reach it.
+  qdrant:
+    image: qdrant/qdrant:v1.19.0
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?set QDRANT_API_KEY in engine/.env}
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - qdrant:/qdrant/storage
+    logging: *logging
+
+volumes:
+  data:
+  qdrant:
