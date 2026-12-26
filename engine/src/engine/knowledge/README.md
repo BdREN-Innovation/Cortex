@@ -327,6 +327,23 @@ the store and back out again; just make sure it survives the round trip.
 file, and produce a complete citation from it alone. If you cannot, the
 reference is not in the store yet.
 
+### The page of a PDF, and a picture of it
+
+A citation of a PDF has `page_start` and `page_end`, and its `link` opens the file at that
+page. They count the sheets of the file, so the number printed on the page may differ.
+`engine ask --pictures` also saves a picture of each cited page in `data/pictures/<site>/`
+and lists it in `Citation.pictures`: useful for scans and tables. It is drawn from the copy
+the crawler saved, so it needs the live index and downloads nothing.
+
+A file is cited by the name the website gives it ("Study Leave Form"), with the address on
+the university's own site, so a reader can open the original there. `Citation.listed_on` is
+the page that links to it. `file_names.py` finds the name; a file that no page names keeps
+the name in its address.
+
+An index from before this gets page numbers and names on its next update. That update reads every file
+again, scans too, but embeds only text that comes out differently, and the files' passages
+where `embed_titles` is on.
+
 ### And it has to reach the final answer
 
 Storing it is not the finish line. **`engine ask` must return the citations

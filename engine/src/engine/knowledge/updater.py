@@ -44,17 +44,19 @@ import numpy as np
 from engine.contracts.documents import Chunk, CleanDocument, make_doc_id
 from engine.contracts.jsonio import flush, read_json, read_jsonl, write_json, write_jsonl
 from engine.crawler import versions
-from engine.crawler.discover import discover
+from engine.crawler.discover import discover, is_document_url
 from engine.crawler.frontier import canonicalize
 from engine.crawler.recency import page_number
 from engine.knowledge import private
 from engine.knowledge.chunking import ChunkConfig, TokenizerUnavailable, chunk_document, relabel
 from engine.knowledge.documents import ExtractConfig, extract_documents
 from engine.knowledge.embedding import build_embedder
+from engine.knowledge.file_names import Named, best, file_names, name_in_address
 from engine.knowledge.indexer import IndexConfig
 from engine.knowledge.office import LEGACY_OFFICE, find_soffice
 from engine.knowledge.parsers import build_parser
 from engine.knowledge.pdf import ocr_problem
+from engine.knowledge.pictures import forget_pictures
 from engine.knowledge.store import (
     LISTED,
     IndexMeta,
@@ -70,9 +72,11 @@ from engine.knowledge.store import (
 log = logging.getLogger(__name__)
 
 # Raise this when files are read in a new way: every page is then read again.
-READER = "3"
+READER = "4"
+# The same for how the names of files are found on the pages that link to them.
+FILE_NAMES = "1"
 # Raise this when text is cut in a new way: every document is then cut again.
-CHUNKER = "3"
+CHUNKER = "4"
 # A file that OCR could not read whole is tried again after this long.
 RETRY = timedelta(hours=6)
 
@@ -342,6 +346,43 @@ def _page_says(run_dir: Path, url: str, record: dict, cache: _Cache) -> tuple[st
     return says["heading"], says["labels"]
 
 
+def _file_names(
+    site_dir: Path, captures: dict[str, versions.Version], removed: set[str], cache: _Cache
+) -> dict[str, list[Named]]:
+    """What pages have ever called each file. The file is there even if none names it."""
+
+    # Those that only their content type gives away.
+    also = {
+        url for url, version in captures.items() if version.is_file and not is_document_url(url)
+    }
+    names: dict[str, list[Named]] = {}
+    for run_dir, url, record in versions.all_captures(site_dir):
+        content = str(record.get("content_path") or "")
+        if content.startswith("docs/"):
+            continue
+        address = str(record.get("url") or url)
+        here = also & versions.linked_from(url, record) if also else set()
+        if not here and not record.get("document_links"):
+            continue
+        digest = (record.get("meta") or {}).get("content_sha256") or f"{run_dir}/{content}"
+        key = _hash("names", FILE_NAMES, address, digest, sorted(here))
+        found = cache.doc(key)
+        if found is None:
+            try:
+                html = (run_dir / content).read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                log.warning("Could not read %s: %s", run_dir / content, exc)
+                continue
+            found = file_names(html, address, here)
+            cache.put_doc(key, found)
+        last = captures.get(url)
+        current = bool(last) and last.last_run_id == run_dir.name and url not in removed
+        for file, said in found.items():
+            known = names.setdefault(file, [])
+            known += [Named(name, sure, address, current) for sure, name in said]
+    return names
+
+
 def _labels(site_dir: Path, cache: _Cache) -> tuple[dict[str, str], set[str], set[str]]:
     """What links have ever called each file, the files that NOC pages link to, and all they do.
 
@@ -503,6 +544,11 @@ def _read_site(
     captures = versions.latest(site_dir)
     _suspected, removed = versions.removals(site_dir)
     labels, listed, noc_links = _labels(site_dir, cache)
+    # A name may be the only thing that tells a private file.
+    names = _file_names(site_dir, captures, removed, cache)
+    for url, found in names.items():
+        if noc := sorted({one.name for one in found if private.names_noc(one.name)}):
+            labels[url] = " | ".join([*filter(None, [labels.get(url)]), *noc])
     dates = versions.known_dates(site_dir)
     corpus = _Corpus({}, [], [], set())
     withholds = not isinstance(withheld, _NothingWithheld)
@@ -665,6 +711,16 @@ def _read_site(
         [captures[url].content_path for url in corpus.unreadable if url in captures], extract
     )
     corpus.may_keep = may_keep
+    # Only now: the checks above tell a document kept from before by its being the same object.
+    for url, doc in corpus.docs.items():
+        if url in captures and captures[url].is_file:
+            name = best(names.get(url, []))
+            page = name.page if name else str(captures[url].record.get("parent_url") or "")
+            corpus.docs[url] = replace(
+                doc,
+                title=name.name if name else name_in_address(url),
+                section_path=[page] if page else [],
+            )
     corpus.withheld.sort()
     corpus.excluded.update(corpus.withheld)
     return corpus
@@ -852,6 +908,7 @@ def _update(
 
     if not damaged:  # else it may be in use still, and goes once there is a new one
         _purge(folder, current, set(corpus.withheld))
+    forget_pictures(data_root, config.site, corpus.withheld)
     write_jsonl(folder / "listed.jsonl.new", corpus.listed)
     os.replace(folder / "listed.jsonl.new", folder / LISTED)
 
@@ -1011,6 +1068,7 @@ def _update(
 
     _drop_collections(record, ours, collection)
     _purge(folder, folder / update.generation, set(corpus.withheld))
+    forget_pictures(data_root, config.site, corpus.withheld)
 
     # The one before stays, because a reader may still have it open. Not simply the
     # two latest names: they hold the time, and a clock may be set back.

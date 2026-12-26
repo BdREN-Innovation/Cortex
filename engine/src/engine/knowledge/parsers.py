@@ -27,6 +27,7 @@ from .pdf import (
     extract_ocr,
     lacks_common_words,
     has_garbled_paragraph,  # added
+    join_pages,
 )
 
 PDF_ENGINES = {
@@ -51,7 +52,8 @@ def parse_doc(path: str) -> dict:
 def parse_pdf(path: str, engine: str = "auto") -> dict:
     if engine == "auto":
         engine = "pdfplumber_positioned" if has_real_tables(path) else "pymupdf"
-    text, tables = PDF_ENGINES[engine](path)
+    pages, tables = PDF_ENGINES[engine](path)
+    text, page_offsets = join_pages(pages)
     ocr_used = False
     # ...rest of the function is unchanged from here
 
@@ -77,14 +79,16 @@ def parse_pdf(path: str, engine: str = "auto") -> dict:
                 "chars": len(text.strip()),
             },
         )
-        text, tables = extract_ocr(path)
+        pages, tables = extract_ocr(path)
+        text, page_offsets = join_pages(pages)
         ocr_used = True
 
     return {
-        "text": text.strip(),
+        "text": text,
         "tables": tables,
-        "empty": len(text.strip()) == 0,
+        "empty": not text,
         "ocr_used": ocr_used,
+        "page_offsets": page_offsets,
     }
 
 

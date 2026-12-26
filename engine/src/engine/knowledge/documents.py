@@ -196,6 +196,7 @@ def _process_pdf(
         fetched_at=page.fetched_at,
         section_path=_section_path_for(page),
         doc_type="pdf",
+        file_type="pdf",
         assets=_tables_to_assets(run_dir, page, parsed.get("tables", []), config), 
         meta={
             **page.meta,

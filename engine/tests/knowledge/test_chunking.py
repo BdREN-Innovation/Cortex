@@ -10,6 +10,7 @@ import pytest
 from bs4 import BeautifulSoup
 
 from engine.contracts.documents import CleanDocument, content_hash
+from engine.knowledge.pdf import join_pages
 from engine.knowledge.chunking import ChunkConfig, chunk_document, estimate_tokens
 from engine.knowledge.extraction import extract, read_table, rows_to_markdown
 from engine.knowledge.indexer import IndexConfig
@@ -514,3 +515,47 @@ from engine.knowledge import ChunkConfig, chunk_documents
 assert ChunkConfig().target_tokens == 350
 """
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_pages_are_named_in_a_file_without_blank_lines():
+    """Then the whole file is one block. The line repeated on each page must not mislead."""
+    text, offsets = "", []
+    for number in range(1, 7):
+        offsets.append([len(text), number])
+        text += "Rajshahi University\n" + f"word{number} on this page goes on.\n" * 30
+    chunks = chunk_document(document(text, page_offsets=offsets), ChunkConfig(100))
+
+    assert len(chunks) > 6
+    for chunk in chunks:
+        inside = {int(n) for n in re.findall(r"word(\d)", chunk.text)}
+        # It may end with the first line of the next page.
+        last = max(inside) + chunk.text.endswith("University")
+        assert (chunk.meta["page_start"], chunk.meta["page_end"]) == (min(inside), last)
+
+
+def _words(page, count):
+    return " ".join([f"word{page}"] * count)
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        # A line too long for one chunk, whose end is joined to what follows it.
+        [f"{_words(n, 20)}\n{_words(n, 400)}\nsigned word{n}" for n in range(1, 5)],
+        # A short line that goes with the block before, then a long one.
+        [f"{_words(1, 30)}\n\nNotes word1\n{_words(1, 400)}"]
+        + [_words(n, 200) for n in range(2, 6)],
+        # The same with a table before it, which is written in another way.
+        [f"{_words(n, 9)}\n\n| Fee | word{n} |\n| --- | --- |\n| a | {n} |\n\nword{n}\n"
+         + _words(n, 300) for n in range(1, 5)],
+        *([f"{_words(1, a)}\n{_words(1, 10)}", f"word2 end\n\n{_words(2, 40)}"]
+          for a in range(60, 125, 5)),
+    ],
+)
+def test_a_chunk_of_one_page_never_names_another(pages):
+    text, offsets = join_pages(pages)
+    for size in (100, 350):
+        for chunk in chunk_document(document(text, page_offsets=offsets), ChunkConfig(size)):
+            inside = {int(n) for n in re.findall(r"word(\d)", chunk.text)}
+            named = (chunk.meta["page_start"], chunk.meta["page_end"])
+            assert named == (min(inside), max(inside))

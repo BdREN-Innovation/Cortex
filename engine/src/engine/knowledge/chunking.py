@@ -332,11 +332,52 @@ class _Provider(ChunkingSerializerProvider):
         )
 
 
+def _origins(
+    piece: str,
+    items: list[str],
+    text: str,
+    offsets: dict[str, int],
+    written: dict[str, list[int]],
+    done: dict[str, int],
+) -> list[int]:
+    """Where a chunk begins and ends in the text, and the blocks between.
+
+    A block's own offset is not enough: a PDF without blank lines is a single one,
+    and all of its chunks would be on page 1. Chunks take the characters of a block in
+    order and change only the white space, so the others are counted, not searched for:
+    `written` holds where each one is, and `done` how many are used.
+    """
+    items = list(dict.fromkeys(items))  # Docling may name a block once for each part
+    origins = [offsets[item] for item in items if item not in written]
+    letters = [char for char in piece if not char.isspace()]
+    left = len(letters)
+    for item in items:
+        if item not in written:
+            continue
+        places, start = written[item], done.get(item, 0)
+        if item != items[-1]:
+            end = len(places)  # another block follows, so this one is finished
+        elif all(other in written for other in items):
+            end = min(start + left, len(places))
+        else:
+            # After a table, which has its own white space and may repeat its names.
+            most = min(left, len(places) - start)
+            mine = [text[place] for place in places[start:start + most]]
+            end = start + next((n for n in range(most, 0, -1) if letters[-n:] == mine[:n]), most)
+        left -= end - start
+        done[item] = end
+        if end > start:
+            origins += [places[start], places[end - 1]]
+    return origins or [offsets[items[0]]]
+
+
 def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
-    """(text, offsets of the blocks it came from) of each chunk."""
+    """(text, offsets of what it came from) of each chunk."""
     count = _counter(config.tokenizer)
     doc = DoclingDocument(name="document")
     offsets: dict[str, int] = {}
+    # Where the characters are of each block that stands in `text` letter for letter.
+    written: dict[str, list[int]] = {}
     tables: dict[str, str] = {}
     headings: list[int] = []
     above: dict[int, int] = {}  # tokens of the headings in force, by level
@@ -386,6 +427,8 @@ def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
             continue
         else:
             add_text(block, offset)
+            places = [n for n, char in enumerate(block, start=offset) if not char.isspace()]
+            written[doc.texts[-1].self_ref] = places
             continue
         offsets[item.self_ref] = offset
 
@@ -395,9 +438,11 @@ def _cut(text: str, config: ChunkConfig) -> list[tuple[str, list[int]]]:
         always_emit_headings=True,
     )
     pieces: list[tuple[str, list[int]]] = []
+    done: dict[str, int] = {}
     for chunk in chunker.chunk(doc):
         piece = chunker.contextualize(chunk).strip()
-        origins = [offsets[item.self_ref] for item in chunk.meta.doc_items]
+        items = [item.self_ref for item in chunk.meta.doc_items]
+        origins = _origins(chunk.text, items, text, offsets, written, done)
         if not piece:
             continue
         # A heading may end the page before. It counts for the first chunk under it.

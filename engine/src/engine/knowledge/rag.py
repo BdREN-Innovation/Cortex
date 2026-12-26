@@ -671,6 +671,9 @@ def _citation_from_chunk(
         ),
         quote=quote,
         published=chunk.published,
+        page_start=chunk.page_start,
+        page_end=chunk.page_end,
+        listed_on=chunk.listed_on,
     )
 
 

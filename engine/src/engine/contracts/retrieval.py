@@ -23,6 +23,11 @@ class RetrievedChunk:
     university_id: str = ""
     # When it was posted, as 2026-12-05. Empty for what has no date.
     published: str = ""
+    # The pages of a PDF it is on, from 1. 0 for anything else.
+    page_start: int = 0
+    page_end: int = 0
+    # The page of the website that links to it, if it is a file.
+    listed_on: str = ""
 
 
 @runtime_checkable
